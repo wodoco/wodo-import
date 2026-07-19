@@ -26,9 +26,16 @@ chrono = { workspace = true }
 # Export archive (ZIP packaging)
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
+# Asana rich text (`html_notes`) — guaranteed-valid XML per the Asana API docs
+quick-xml = "0.36"
+
 # Async + HTTP (Jira/Linear fetchers)
 tokio = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 # Logging
 tracing = { workspace = true }
+
+[dev-dependencies]
+# Template-spec tests author fixtures in the shipped YAML format
+serde_yaml = "0.9"

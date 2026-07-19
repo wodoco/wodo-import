@@ -735,6 +735,7 @@ pub fn convert(src: &LinearWorkspace) -> LinearConversion {
             deleted: false,
             deleted_at: None,
             parent_id: comment.parent.as_ref().map(|p| det_id("comment", &p.id)),
+            reactions: HashMap::new(),
         });
     }
 
@@ -775,6 +776,7 @@ pub fn convert(src: &LinearWorkspace) -> LinearConversion {
                 created_by: d.creator.as_ref().map(|c| det_id("user", &c.id)),
                 updated_at: d.updated_at.clone(),
                 archived_at: None,
+                discussions: Vec::new(),
             }
         })
         .collect();

@@ -801,6 +801,7 @@ pub fn jira_to_space_export(project: &JiraProject, issues: &[JiraIssue]) -> Jira
                 deleted: false,
                 deleted_at: None,
                 parent_id: None, // Jira comments are flat
+                reactions: HashMap::new(),
             });
         }
     }

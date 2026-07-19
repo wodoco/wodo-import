@@ -19,7 +19,7 @@
 //! to the nil UUID with the exported name snapshot (the template-comments
 //! pattern — the backfill leaves it permanent).
 
-use crate::export::types::{ExportComment, ExportItem, SpaceExport};
+use crate::export::types::{ExportComment, ExportDiscussion, ExportItem, SpaceExport};
 use crate::filter_token::remap_filters_for_import;
 use crate::template::instantiator::{
     build_cycle_config, build_labels, build_views, decode_base64_to_doc,
@@ -68,6 +68,11 @@ pub struct ImportBuildResult {
     pub comments_doc: Option<Doc>,
     /// Separate Yjs docs per document, keyed by NEW document ID
     pub document_docs: Vec<(String, Doc)>,
+    /// Per-document discussions blobs (`documents/{doc}/comments.yjs`),
+    /// keyed by NEW document ID. Anchors are eagerly re-derived against
+    /// the imported content (see [`reanchor`]); only documents that
+    /// exported discussions produce an entry.
+    pub discussion_docs: Vec<(String, Doc)>,
     /// Documents with regenerated UUIDs (for Postgres INSERT)
     pub document_manifest: Vec<DocumentManifestEntry>,
     /// Old → new attachment UUIDs (already substituted into the blobs);
@@ -159,13 +164,19 @@ pub fn build_space_from_export(
         // cycle/label/milestone tokens carry over verbatim, user/team tokens
         // are remapped through the mapping ladder (unmappable ones dropped).
         let remapped_views = remap_view_filters(&export.views, maps, &mut counters);
-        build_views(&mut txn, &config, &remapped_views, &|f| {
-            if f.is_empty() {
-                None
-            } else {
-                Some(f.to_string())
-            }
-        });
+        build_views(
+            &mut txn,
+            &config,
+            &remapped_views,
+            &|f| {
+                if f.is_empty() {
+                    None
+                } else {
+                    Some(f.to_string())
+                }
+            },
+            importer_id,
+        );
         build_cycle_config(&mut txn, &config, export.cycle_config.as_ref());
         build_cycles_instances(&mut txn, &config, export);
 
@@ -305,6 +316,39 @@ pub fn build_space_from_export(
         })
         .collect();
 
+    // ── Per-document discussions blobs (eager re-anchoring) ──────────────
+    // Anchors re-derive their relative positions against the JUST-BUILT
+    // content doc: the exported quote is located in the imported text and
+    // fresh yrs sticky indexes are minted (reanchor module). Quotes that
+    // no longer match import with `orphaned: true` — nothing is dropped.
+    // A document without a content doc (text-only converter export) still
+    // gets its discussions; every anchor is orphaned there.
+    let content_by_new_id: HashMap<&str, &Doc> = document_docs
+        .iter()
+        .map(|(id, doc)| (id.as_str(), doc))
+        .collect();
+    let mut orphaned_anchors = 0usize;
+    let discussion_docs: Vec<(String, Doc)> = export
+        .documents
+        .iter()
+        .filter_map(|d| {
+            if d.discussions.is_empty() {
+                return None;
+            }
+            let new_id = doc_id_map.get(&d.id)?;
+            let content_doc = content_by_new_id.get(new_id.as_str()).copied();
+            let doc = build_discussions_doc(
+                &d.discussions,
+                content_doc,
+                maps,
+                &blob_uuid_map,
+                &mut unmapped_authors,
+                &mut orphaned_anchors,
+            );
+            Some((new_id.clone(), doc))
+        })
+        .collect();
+
     let document_manifest = export
         .documents
         .iter()
@@ -338,8 +382,14 @@ pub fn build_space_from_export(
     }
     if !unmapped_authors.is_empty() {
         warnings.push(format!(
-            "{} comment authors had no match in this organization; their comments keep the exported name without an account",
+            "{} comment or discussion authors had no match in this organization; their posts keep the exported name without an account",
             unmapped_authors.len()
+        ));
+    }
+    if orphaned_anchors > 0 {
+        warnings.push(format!(
+            "{} discussion anchors could not be re-attached to the imported document text and were marked orphaned (their quotes are preserved)",
+            orphaned_anchors
         ));
     }
     if counters.fallback_creators > 0 {
@@ -372,11 +422,179 @@ pub fn build_space_from_export(
         archive_doc,
         comments_doc,
         document_docs,
+        discussion_docs,
         document_manifest,
         attachment_id_map,
         max_short_id,
         warnings,
     }
+}
+
+/// Build one document's discussions blob (`documents/{doc}/comments.yjs`)
+/// from its exported discussions. Discussion and message UUIDs carry over
+/// (Yjs-isolated, per-blob); authors go through the mapping ladder with the
+/// nil-UUID + name-snapshot fallback (the comment convention). Anchors are
+/// eagerly re-anchored against `content_doc` — see [`reanchor`].
+fn build_discussions_doc(
+    discussions: &[ExportDiscussion],
+    content_doc: Option<&Doc>,
+    maps: &ImportMaps,
+    blob_uuid_map: &HashMap<String, String>,
+    unmapped_authors: &mut HashSet<String>,
+    orphaned_anchors: &mut usize,
+) -> Doc {
+    let nil_author = uuid::Uuid::nil().to_string();
+    let doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    let discussions_map = txn.get_or_insert_map("discussions");
+
+    fn set_str(txn: &mut yrs::TransactionMut, m: &yrs::MapRef, k: &str, v: &str) {
+        m.insert(txn, Arc::<str>::from(k), Any::String(Arc::from(v)));
+    }
+
+    for disc in discussions {
+        let dmap: yrs::MapRef =
+            discussions_map.insert(&mut txn, disc.id.as_str(), MapPrelim::default());
+        set_str(&mut txn, &dmap, "id", &disc.id);
+        set_str(&mut txn, &dmap, "title", &disc.title);
+        // Unknown status strings degrade to "open" — an unreadable status
+        // must not render a discussion unopenable.
+        let status = if disc.status == "resolved" {
+            "resolved"
+        } else {
+            "open"
+        };
+        set_str(&mut txn, &dmap, "status", status);
+        if let Some(ref decision) = disc.decision {
+            set_str(&mut txn, &dmap, "decision", decision);
+        }
+
+        let created_by = match maps.user_map.get(&disc.created_by) {
+            Some(new) => new.as_str(),
+            None => {
+                unmapped_authors.insert(disc.created_by.clone());
+                nil_author.as_str()
+            }
+        };
+        set_str(&mut txn, &dmap, "created_by", created_by);
+        set_str(
+            &mut txn,
+            &dmap,
+            "created_by_name",
+            disc.created_by_name.as_deref().unwrap_or("Unknown user"),
+        );
+        if let Some(ref created_at) = disc.created_at {
+            set_str(&mut txn, &dmap, "created_at", created_at);
+        }
+        if status == "resolved" {
+            if let Some(ref resolved_at) = disc.resolved_at {
+                set_str(&mut txn, &dmap, "resolved_at", resolved_at);
+            }
+            // Resolution attribution goes through the ladder; an unmappable
+            // resolver is simply omitted (the resolved state matters more
+            // than who did it — same policy as label deprecators).
+            if let Some(new) = disc
+                .resolved_by
+                .as_ref()
+                .and_then(|by| maps.user_map.get(by))
+            {
+                set_str(&mut txn, &dmap, "resolved_by", new);
+            }
+        }
+
+        // Messages + messages_order (non-deleted, export order — the
+        // comment threads_order convention).
+        let messages: yrs::MapRef = dmap.insert(&mut txn, "messages", MapPrelim::default());
+        let order: yrs::ArrayRef = dmap.insert(&mut txn, "messages_order", ArrayPrelim::default());
+        for msg in &disc.messages {
+            let mmap: yrs::MapRef =
+                messages.insert(&mut txn, msg.id.as_str(), MapPrelim::default());
+            set_str(&mut txn, &mmap, "id", &msg.id);
+            let author_id = match maps.user_map.get(&msg.author_id) {
+                Some(new) => new.as_str(),
+                None => {
+                    unmapped_authors.insert(msg.author_id.clone());
+                    nil_author.as_str()
+                }
+            };
+            set_str(&mut txn, &mmap, "author_id", author_id);
+            set_str(
+                &mut txn,
+                &mmap,
+                "author_name",
+                msg.author_name.as_deref().unwrap_or("Unknown user"),
+            );
+            if let Some(ref created_at) = msg.created_at {
+                set_str(&mut txn, &mmap, "created_at", created_at);
+            }
+            if let Some(ref edited_at) = msg.edited_at {
+                set_str(&mut txn, &mmap, "edited_at", edited_at);
+            }
+            mmap.insert(
+                &mut txn,
+                Arc::<str>::from("deleted"),
+                Any::Bool(msg.deleted),
+            );
+            if let Some(ref deleted_at) = msg.deleted_at {
+                set_str(&mut txn, &mmap, "deleted_at", deleted_at);
+            }
+
+            write_reactions(&mut txn, &mmap, &msg.reactions, maps);
+
+            // Rich content: same decode + UUID-remap path as comments.
+            // Mention pills ride along; no inbox fan-out happens because
+            // this is pure Doc construction (no observers attached).
+            let frag: yrs::XmlFragmentRef =
+                mmap.insert(&mut txn, "content", XmlFragmentPrelim::default());
+            if let Some(ref content_b64) = msg.content_yjs {
+                let _ = decode_base64_to_xml_fragment(
+                    content_b64,
+                    "content",
+                    &mut txn,
+                    &frag,
+                    blob_uuid_map,
+                );
+            }
+
+            if !msg.deleted {
+                order.push_back(&mut txn, Any::String(Arc::from(msg.id.as_str())));
+            }
+        }
+
+        // Anchors: eager re-anchoring. The reanchor call takes its own
+        // transaction on the CONTENT doc (a different Doc — no conflict
+        // with the discussions-doc txn held here).
+        let anchors: yrs::ArrayRef = dmap.insert(&mut txn, "anchors", ArrayPrelim::default());
+        for anchor in &disc.anchors {
+            let reanchored = content_doc.and_then(|cd| {
+                reanchor::reanchor_quote(cd, &anchor.quote, &anchor.prefix, &anchor.suffix)
+            });
+            let orphaned = reanchored.is_none();
+            if orphaned {
+                *orphaned_anchors += 1;
+            }
+            let amap: yrs::MapRef = anchors.push_back(&mut txn, MapPrelim::default());
+            set_str(&mut txn, &amap, "id", &anchor.id);
+            let (rel_start, rel_end) = match &reanchored {
+                Some(r) => (r.rel_start.as_str(), r.rel_end.as_str()),
+                // Orphaned: empty positions (the client's decodeRel treats
+                // them as unresolvable; the quote is what carries meaning).
+                None => ("", ""),
+            };
+            set_str(&mut txn, &amap, "rel_start", rel_start);
+            set_str(&mut txn, &amap, "rel_end", rel_end);
+            set_str(&mut txn, &amap, "quote", &anchor.quote);
+            set_str(&mut txn, &amap, "prefix", &anchor.prefix);
+            set_str(&mut txn, &amap, "suffix", &anchor.suffix);
+            if let Some(ref created_at) = anchor.created_at {
+                set_str(&mut txn, &amap, "created_at", created_at);
+            }
+            amap.insert(&mut txn, Arc::<str>::from("orphaned"), Any::Bool(orphaned));
+        }
+    }
+
+    drop(txn);
+    doc
 }
 
 /// Write one item into a doc's `items` map + `items_order` array.
@@ -650,9 +868,40 @@ fn write_comment(
         set_str(txn, &cmap, "parent_id", parent_id);
     }
 
+    write_reactions(txn, &cmap, &comment.reactions, maps);
+
     let frag: yrs::XmlFragmentRef = cmap.insert(txn, "content", XmlFragmentPrelim::default());
     if let Some(ref content_b64) = comment.content_yjs {
         let _ = decode_base64_to_xml_fragment(content_b64, "content", txn, &frag, blob_uuid_map);
+    }
+}
+
+/// Write `reactions: emoji → { mapped_user_id: true }` onto a comment or
+/// discussion-message YMap. Reactors with no match in the target org are
+/// dropped silently — a reaction from an unresolvable account carries no
+/// meaning here. Emojis left with no mapped reactors are omitted entirely.
+fn write_reactions(
+    txn: &mut yrs::TransactionMut,
+    parent: &yrs::MapRef,
+    reactions: &HashMap<String, Vec<String>>,
+    maps: &ImportMaps,
+) {
+    if reactions.is_empty() {
+        return;
+    }
+    let rmap: yrs::MapRef = parent.insert(txn, "reactions", MapPrelim::default());
+    for (emoji, reactors) in reactions {
+        let mapped: Vec<&String> = reactors
+            .iter()
+            .filter_map(|uid| maps.user_map.get(uid))
+            .collect();
+        if mapped.is_empty() {
+            continue;
+        }
+        let emoji_map: yrs::MapRef = rmap.insert(txn, emoji.as_str(), MapPrelim::default());
+        for uid in mapped {
+            emoji_map.insert(txn, Arc::<str>::from(uid.as_str()), Any::Bool(true));
+        }
     }
 }
 
@@ -1004,11 +1253,37 @@ fn build_documents_metadata(
 /// External-tool → SpaceExport converters (Linear, …). Pure, DB-free.
 pub mod convert;
 
+/// Eager re-anchoring of discussion anchors against imported document text.
+pub mod reanchor;
+
 /// Fetch a Linear team over GraphQL and package it as an import-wizard ZIP.
 pub mod linear_fetch;
 
 /// Fetch a Jira project over REST and package it as an import-wizard ZIP.
 pub mod jira_fetch;
+
+/// Fetch a Trello board over REST and package it as an import-wizard ZIP.
+pub mod trello_fetch;
+
+/// Fetch an Asana project over REST and package it as an import-wizard ZIP.
+pub mod asana_fetch;
+
+/// Per-file cap for imported attachments. Fetchers hold one attachment in
+/// memory at a time; this bounds that (and the archive size) against
+/// pathological sources. Oversize files are skipped with a warning.
+pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
+
+/// `Some(reason)` when an attachment of `len` bytes exceeds the cap. Checked
+/// against the Content-Length before the body read AND the actual bytes after
+/// (servers don't always declare a length). Shared by the fetchers.
+pub(crate) fn attachment_too_large(len: u64) -> Option<String> {
+    (len > MAX_ATTACHMENT_BYTES).then(|| {
+        format!(
+            "{len} bytes exceeds the {} MB attachment cap",
+            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+        )
+    })
+}
 
 /// Truncate `s` to at most `n` bytes for inclusion in an error/log message,
 /// appending `…` when shortened. Backs up to a UTF-8 char boundary first, so a
@@ -1027,12 +1302,20 @@ pub(crate) fn truncate(s: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::{attachment_too_large, truncate, MAX_ATTACHMENT_BYTES};
 
     #[test]
     fn truncate_backs_up_to_char_boundary() {
         assert_eq!(truncate("hello", 10), "hello"); // within limit → unchanged
         assert_eq!(truncate("é", 1), "…"); // byte 1 splits é → back up to 0
         assert_eq!(truncate("a😀b", 2), "a…"); // byte 2 splits the emoji → "a"
+    }
+
+    #[test]
+    fn attachment_cap_boundary() {
+        assert_eq!(attachment_too_large(0), None);
+        assert_eq!(attachment_too_large(MAX_ATTACHMENT_BYTES), None); // cap is inclusive
+        let msg = attachment_too_large(MAX_ATTACHMENT_BYTES + 1).expect("over cap");
+        assert!(msg.contains("50 MB"), "names the cap: {msg}");
     }
 }

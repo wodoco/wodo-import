@@ -64,6 +64,9 @@ enum TextSegment<'a> {
     Plain(&'a str),
     Bold(&'a str),
     Italic(&'a str),
+    /// Both marks on one span: `***text***`, or nesting (`*a **b** c*`,
+    /// `**a *b* c**`). Emitted as two overlapping formatting ranges.
+    BoldItalic(&'a str),
     Strike(&'a str),
     Code(&'a str),
     /// Hyperlink `[text](href)` — rendered as a `link` mark over `text`.
@@ -151,6 +154,16 @@ fn segments_to_formatted_content(segments: &[TextSegment<'_>]) -> FormattedTextC
                     length: s.len() as u32,
                     mark_type: MarkType::Italic,
                 });
+            }
+            TextSegment::BoldItalic(s) => {
+                text.push_str(s);
+                for mark_type in [MarkType::Bold, MarkType::Italic] {
+                    ranges.push(FormattingRange {
+                        start,
+                        length: s.len() as u32,
+                        mark_type,
+                    });
+                }
             }
             TextSegment::Strike(s) => {
                 text.push_str(s);
@@ -325,7 +338,8 @@ fn apply_mark(
 /// - `> blockquote`
 /// - ``` `​``language ... `​`` ``` code blocks
 /// - GFM tables: `| header | header |` with `| --- | --- |` separator
-/// - Inline formatting: **bold**, *italic*, ~~strike~~, `code`
+/// - Inline formatting: **bold**, *italic*, ~~strike~~, `code`, and
+///   bold+italic (`***both***`, `*a **b** c*`, `**a *b* c**`)
 /// - `[[WDO-42]]` item references (requires resolver)
 pub fn write_markdown_to_fragment(
     txn: &mut yrs::TransactionMut,
@@ -417,10 +431,61 @@ pub fn write_markdown_to_fragment(
             continue;
         }
 
-        // 8. Default: paragraph
-        write_paragraph_element(txn, frag, element_index, line, resolver);
+        // 8. Default: paragraph — GFM soft wrap: consecutive plain lines are
+        // ONE paragraph until a blank line or block construct interrupts.
+        // Joining before inline parsing also lets marks span source line
+        // breaks (`**bold\nacross lines**`).
+        let mut paragraph = line.trim().to_string();
+        while let Some(next) = lines.peek() {
+            if interrupts_paragraph(next) {
+                break;
+            }
+            paragraph.push(' ');
+            paragraph.push_str(next.trim());
+            lines.next();
+        }
+        write_paragraph_element(txn, frag, element_index, &paragraph, resolver);
         element_index += 1;
     }
+}
+
+/// Whether a line ends paragraph/list-item accumulation (GFM soft wrap): a
+/// blank line or the start of any block construct. Pipe-containing lines
+/// interrupt so a following `| --- |` separator can still begin a table
+/// (a lone pipe-line that turns out not to be a table simply starts a new
+/// paragraph — harmless).
+fn interrupts_paragraph(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty()
+        || try_parse_heading_line(line).is_some()
+        || trimmed.starts_with("```")
+        || is_task_list_start(line)
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || is_ordered_list_start(line)
+        || trimmed.starts_with('>')
+        || line.contains('|')
+        || try_parse_standalone_image(line).is_some()
+}
+
+/// Consume GFM lazy-continuation lines of a list item: indented, non-empty,
+/// and not themselves a block construct or new list marker. Returns the item
+/// text with continuations joined by single spaces.
+fn take_list_item_continuations<'a>(
+    first_text: &str,
+    lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
+) -> String {
+    let mut text = first_text.trim_end().to_string();
+    while let Some(next) = lines.peek() {
+        let is_indented = next.starts_with(' ') || next.starts_with('\t');
+        if !is_indented || interrupts_paragraph(next) {
+            break;
+        }
+        text.push(' ');
+        text.push_str(next.trim());
+        lines.next();
+    }
+    text
 }
 
 /// Try to parse a line as a heading.
@@ -557,9 +622,9 @@ fn write_bullet_list_element<'a>(
         .strip_prefix("- ")
         .or_else(|| first_line.trim().strip_prefix("* "))
         .unwrap_or(first_line.trim());
-    items.push(first_text.to_string());
+    items.push(take_list_item_continuations(first_text, lines));
 
-    // Collect consecutive bullet items
+    // Collect consecutive bullet items (with lazy continuations)
     while let Some(line) = lines.peek() {
         let trimmed = line.trim();
         // Stop if we hit a task list item (they look similar but are different)
@@ -570,8 +635,9 @@ fn write_bullet_list_element<'a>(
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
         {
-            items.push(text.to_string());
+            let text = text.to_string();
             lines.next();
+            items.push(take_list_item_continuations(&text, lines));
         } else {
             break;
         }
@@ -602,13 +668,17 @@ fn write_ordered_list_element<'a>(
     let mut items = Vec::new();
 
     // Extract text from first line
-    items.push(extract_ordered_list_text(first_line).to_string());
+    items.push(take_list_item_continuations(
+        extract_ordered_list_text(first_line),
+        lines,
+    ));
 
-    // Collect consecutive numbered items
+    // Collect consecutive numbered items (with lazy continuations)
     while let Some(line) = lines.peek() {
         if is_ordered_list_start(line) {
-            items.push(extract_ordered_list_text(line).to_string());
+            let text = extract_ordered_list_text(line).to_string();
             lines.next();
+            items.push(take_list_item_continuations(&text, lines));
         } else {
             break;
         }
@@ -641,14 +711,15 @@ fn write_task_list_element<'a>(
 
     // Extract from first line
     let (text, checked) = extract_task_item(first_line);
-    items.push((text.to_string(), checked));
+    items.push((take_list_item_continuations(text, lines), checked));
 
-    // Collect consecutive task list items
+    // Collect consecutive task list items (with lazy continuations)
     while let Some(line) = lines.peek() {
         if is_task_list_start(line) {
             let (text, checked) = extract_task_item(line);
-            items.push((text.to_string(), checked));
+            let text = text.to_string();
             lines.next();
+            items.push((take_list_item_continuations(&text, lines), checked));
         } else {
             break;
         }
@@ -930,7 +1001,10 @@ fn parse_link_like(s: &str) -> Option<(&str, &str, usize)> {
 }
 
 /// Parse text for inline markdown formatting: **bold**, *italic*, ~~strike~~,
-/// `code`, [text](href) links, ![alt](src) images, [[item-ref]].
+/// `code`, [text](href) links, ![alt](src) images, [[item-ref]]. Bold and
+/// italic may combine: `***both***` and one level of nesting (`*a **b** c*`,
+/// `**a *b* c**`). Deeper GFM nesting (e.g. strike inside emphasis) and
+/// `_underscore_` emphasis are not supported.
 /// Returns segments that can be converted to XmlIn elements.
 fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
     let mut segments = Vec::new();
@@ -949,12 +1023,30 @@ fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
             }
         }
 
-        // Try to match bold (**text**)
+        // Try to match bold+italic (***text***). Must be checked before **
+        // so the shared prefix doesn't split into Bold("*text") + a stray
+        // star. Jira's ADF converter emits this form for text carrying both
+        // marks.
+        if let Some(rest) = remaining.strip_prefix("***") {
+            if !rest.starts_with('*') {
+                if let Some(end) = rest.find("***") {
+                    let content = &rest[..end];
+                    if !content.is_empty() && !content.contains('*') {
+                        segments.push(TextSegment::BoldItalic(content));
+                        remaining = &rest[end + 3..];
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Try to match bold (**text**). Nested `*italic*` inside is lifted
+        // to bold+italic.
         if let Some(rest) = remaining.strip_prefix("**") {
             if let Some(end) = rest.find("**") {
                 let bold_content = &rest[..end];
                 if !bold_content.is_empty() {
-                    segments.push(TextSegment::Bold(bold_content));
+                    push_bold_run(&mut segments, bold_content);
                     remaining = &rest[end + 2..];
                     continue;
                 }
@@ -973,19 +1065,18 @@ fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
             }
         }
 
-        // Try to match italic (*text*) - must check after ** to avoid conflicts
+        // Try to match italic (*text*) - must check after ** to avoid
+        // conflicts. The closing-delimiter search skips over nested
+        // `**bold**` spans, so `*a **b** c*` italicizes the whole run with
+        // "b" bold+italic.
         if let Some(rest) = remaining.strip_prefix('*') {
             // Make sure it's not ** (already handled above)
             if !rest.starts_with('*') {
-                if let Some(end) = rest.find('*') {
-                    // Make sure the closing * is not part of **
-                    if end > 0 && !rest[end..].starts_with("**") {
-                        let italic_content = &rest[..end];
-                        if !italic_content.is_empty() {
-                            segments.push(TextSegment::Italic(italic_content));
-                            remaining = &rest[end + 1..];
-                            continue;
-                        }
+                if let Some(end) = find_single_star(rest) {
+                    if end > 0 {
+                        push_italic_run(&mut segments, &rest[..end]);
+                        remaining = &rest[end + 1..];
+                        continue;
                     }
                 }
             }
@@ -1042,6 +1133,66 @@ fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
     }
 
     segments
+}
+
+/// Position of the first `*` in `text` that is NOT part of a `**` pair — the
+/// closing delimiter of an italic span that may contain bold. Byte scan is
+/// safe: `*` is ASCII and never a UTF-8 continuation byte.
+fn find_single_star(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+            } else {
+                return Some(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Emit an italic span, lifting nested `**bold**` parts to bold+italic.
+/// On an unpaired `**` the remainder is emitted as plain italic (stars
+/// literal) — degraded, never dropped.
+fn push_italic_run<'a>(segments: &mut Vec<TextSegment<'a>>, mut content: &'a str) {
+    while let Some(open) = content.find("**") {
+        let after = &content[open + 2..];
+        let Some(close) = after.find("**") else { break };
+        if close == 0 {
+            break;
+        }
+        if open > 0 {
+            segments.push(TextSegment::Italic(&content[..open]));
+        }
+        segments.push(TextSegment::BoldItalic(&after[..close]));
+        content = &after[close + 2..];
+    }
+    if !content.is_empty() {
+        segments.push(TextSegment::Italic(content));
+    }
+}
+
+/// Emit a bold span, lifting nested `*italic*` parts to bold+italic.
+fn push_bold_run<'a>(segments: &mut Vec<TextSegment<'a>>, mut content: &'a str) {
+    while let Some(open) = content.find('*') {
+        let after = &content[open + 1..];
+        let Some(close) = after.find('*') else { break };
+        if close == 0 {
+            break;
+        }
+        if open > 0 {
+            segments.push(TextSegment::Bold(&content[..open]));
+        }
+        segments.push(TextSegment::BoldItalic(&after[..close]));
+        content = &after[close + 1..];
+    }
+    if !content.is_empty() {
+        segments.push(TextSegment::Bold(content));
+    }
 }
 
 /// Type alias for item reference resolver function.
@@ -1219,6 +1370,62 @@ mod tests {
         assert!(matches!(segments[0], TextSegment::Plain("Hello ")));
         assert!(matches!(segments[1], TextSegment::Bold("bold")));
         assert!(matches!(segments[2], TextSegment::Plain(" world")));
+    }
+
+    #[test]
+    fn test_parse_inline_formatting_italic_containing_bold() {
+        // The persona-doc shape that shipped broken: an italic span with a
+        // bold run inside. Must NOT fall apart into literal stars.
+        let segments =
+            parse_inline_formatting("*Pinned to the **Maya (first-timer)** label value.*");
+        assert_eq!(segments.len(), 3, "got: {segments:?}");
+        assert!(matches!(segments[0], TextSegment::Italic("Pinned to the ")));
+        assert!(matches!(
+            segments[1],
+            TextSegment::BoldItalic("Maya (first-timer)")
+        ));
+        assert!(matches!(segments[2], TextSegment::Italic(" label value.")));
+    }
+
+    #[test]
+    fn test_parse_inline_formatting_bold_containing_italic() {
+        let segments = parse_inline_formatting("**a *b* c**");
+        assert_eq!(segments.len(), 3, "got: {segments:?}");
+        assert!(matches!(segments[0], TextSegment::Bold("a ")));
+        assert!(matches!(segments[1], TextSegment::BoldItalic("b")));
+        assert!(matches!(segments[2], TextSegment::Bold(" c")));
+    }
+
+    #[test]
+    fn test_parse_inline_formatting_triple_star() {
+        // Jira's ADF converter emits ***text*** for strong+em text nodes.
+        let segments = parse_inline_formatting("both ***marks*** here");
+        assert_eq!(segments.len(), 3, "got: {segments:?}");
+        assert!(matches!(segments[0], TextSegment::Plain("both ")));
+        assert!(matches!(segments[1], TextSegment::BoldItalic("marks")));
+        assert!(matches!(segments[2], TextSegment::Plain(" here")));
+    }
+
+    #[test]
+    fn test_bold_italic_segment_yields_overlapping_ranges() {
+        // BoldItalic must produce BOTH marks over the same span — the writer
+        // applies them as two XmlText.format() calls.
+        let segments = parse_inline_formatting("***x***");
+        let content = segments_to_formatted_content(&segments);
+        assert_eq!(content.text, "x");
+        assert_eq!(content.ranges.len(), 2);
+        for range in &content.ranges {
+            assert_eq!(range.start, 0);
+            assert_eq!(range.length, 1);
+        }
+        assert!(content
+            .ranges
+            .iter()
+            .any(|r| matches!(r.mark_type, MarkType::Bold)));
+        assert!(content
+            .ranges
+            .iter()
+            .any(|r| matches!(r.mark_type, MarkType::Italic)));
     }
 
     #[test]
@@ -2179,6 +2386,91 @@ mod tests {
     fn test_split_table_row_empty_cells() {
         assert_eq!(split_table_row("| | b |"), vec!["", "b"]);
         assert_eq!(split_table_row("| a | |"), vec!["a", ""]);
+    }
+
+    // =========================================================================
+    // GFM soft wrap: joined paragraphs + list-item lazy continuations
+    // =========================================================================
+
+    #[test]
+    fn test_soft_wrapped_lines_join_into_one_paragraph() {
+        let markdown = "This space follows a bid from *\"should we even do this?\"* to handing the\nsigned work over to delivery.\n\nA second paragraph.";
+        let xml = write_markdown_to_fragment_xml(markdown);
+
+        assert_eq!(
+            xml.matches("<paragraph>").count(),
+            2,
+            "blank line separates paragraphs; soft-wrapped lines don't: {}",
+            xml
+        );
+        assert!(
+            xml.contains("to handing the signed work over to delivery."),
+            "wrapped lines join with a single space: {}",
+            xml
+        );
+    }
+
+    #[test]
+    fn test_inline_marks_span_soft_wrapped_lines() {
+        let markdown = "It is built around one idea: **phases are\nguidance, not gates.**";
+        let xml = write_markdown_to_fragment_xml(markdown);
+
+        assert!(
+            xml.contains("<bold>phases are guidance, not gates.</bold>"),
+            "bold spanning a source line break must resolve: {}",
+            xml
+        );
+        assert!(!xml.contains("**"), "no literal markers left: {}", xml);
+    }
+
+    #[test]
+    fn test_ordered_list_with_continuation_lines_stays_one_list() {
+        let markdown = "1. **Bid decision** — qualify before you invest. The only deliverable is\n   an honest bid / no-bid call.\n2. **Proposal submitted** — usually the one date you don't control.\n   Everything funnels into it.\n3. **Contract signed** — clarifications and legal.\n4. **Delivery handover** — knowledge lands with delivery.";
+        let xml = write_markdown_to_fragment_xml(markdown);
+
+        assert_eq!(
+            xml.matches("<orderedList").count(),
+            1,
+            "continuation lines must not split the list: {}",
+            xml
+        );
+        assert_eq!(xml.matches("<listItem>").count(), 4, "four items: {}", xml);
+        assert!(
+            xml.contains(
+                "qualify before you invest. The only deliverable is an honest bid / no-bid call."
+            ),
+            "continuation joins into its item: {}",
+            xml
+        );
+    }
+
+    #[test]
+    fn test_bullet_and_task_lists_with_continuation_lines() {
+        let markdown = "- **Status** tracks the work: Todo, Doing, **Waiting** — parked on someone\n  else (the client, a partner, legal) — Done, Dropped.\n- Second bullet.\n\n- [ ] We can meet every mandatory requirement (or have a credible\n      waiver path)\n- [x] Done one.";
+        let xml = write_markdown_to_fragment_xml(markdown);
+
+        assert_eq!(
+            xml.matches("<bulletList>").count(),
+            1,
+            "one bullet list: {}",
+            xml
+        );
+        assert!(
+            xml.contains("parked on someone else (the client, a partner, legal)"),
+            "bullet continuation joins: {}",
+            xml
+        );
+        assert_eq!(
+            xml.matches("<taskList>").count(),
+            1,
+            "one task list: {}",
+            xml
+        );
+        assert!(
+            xml.contains("requirement (or have a credible waiver path)"),
+            "task continuation joins: {}",
+            xml
+        );
     }
 
     #[test]

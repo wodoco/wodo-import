@@ -8,5 +8,8 @@
 //! a separate fetcher resolves later.
 
 pub mod adf;
+pub mod asana;
+pub mod asana_html;
 pub mod jira;
 pub mod linear;
+pub mod trello;

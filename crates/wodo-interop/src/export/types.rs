@@ -8,6 +8,12 @@
 //! whose entries are named `attachments/{uuid}/{filename}`), `users`/`teams` snapshot
 //! manifests for every referenced UUID, and full-fidelity comments (`content_yjs`,
 //! `author_name`, `edited_at`, `deleted_at`).
+//!
+//! 2026-07 (still v2, additive with serde defaults): document `discussions`.
+//! Anchors export quote/prefix/suffix ONLY —
+//! relative positions encode source-doc CRDT identity and are re-derived
+//! eagerly at import time (quote match → fresh positions; no match →
+//! `orphaned: true`, quote preserved).
 
 use crate::template::types::{
     TemplateArchiveConfig, TemplateCycleConfig, TemplateLabels, TemplateViews,
@@ -177,6 +183,11 @@ pub struct ExportComment {
     pub deleted_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// emoji → user UUIDs who reacted (same author-ref convention as
+    /// discussion messages). Additive field — absent in older exports
+    /// (serde default).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub reactions: HashMap<String, Vec<String>>,
 }
 
 /// Attachment metadata from the Postgres `attachments` table. The `id` is the
@@ -257,4 +268,86 @@ pub struct ExportDocument {
     pub updated_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<String>,
+    /// Discussions on this document (`documents/{doc}/comments.yjs`).
+    /// Additive v2 field — absent in older exports (serde default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discussions: Vec<ExportDiscussion>,
+}
+
+/// A discussion on a document.
+///
+/// Author references follow the comment convention: `created_by` /
+/// `resolved_by` are user UUID strings remapped through the import ladder,
+/// with `created_by_name` as the frozen display snapshot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExportDiscussion {
+    pub id: String,
+    /// Plain last-write-wins title (empty = untitled).
+    #[serde(default)]
+    pub title: String,
+    /// `"open"` or `"resolved"`.
+    pub status: String,
+    /// One-line outcome, pinned when resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
+    pub created_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    /// In `messages_order` sequence (any stragglers appended by created_at).
+    #[serde(default)]
+    pub messages: Vec<ExportDiscussionMessage>,
+    /// Quote/context only — NO relative positions (see module docs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anchors: Vec<ExportDiscussionAnchor>,
+}
+
+/// A message inside a discussion — the item-comment shape plus reactions.
+/// Content uses the same dual serialization as comments: `content_text` for
+/// readability, `content_yjs` (base64 Yjs update, `content` XmlFragment) as
+/// the authoritative rich text. Soft-deleted messages keep their content.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExportDiscussionMessage {
+    pub id: String,
+    pub author_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_yjs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_at: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+    /// emoji → user UUIDs who reacted (same author-ref convention).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub reactions: HashMap<String, Vec<String>>,
+}
+
+/// An anchor tying a discussion to a range in the document text — exported
+/// as its recovery data only. `quote` is the anchored text snapshot;
+/// `prefix`/`suffix` are up to 32 chars of context on each side, used to
+/// disambiguate when the quote occurs more than once. The importer
+/// re-derives fresh relative positions from these (eager re-anchoring);
+/// unmatched quotes import with `orphaned: true` — nothing is dropped.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExportDiscussionAnchor {
+    pub id: String,
+    pub quote: String,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
 }

@@ -219,6 +219,17 @@ pub struct TemplateItem {
     /// comments are excluded at save time.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<TemplateComment>,
+    /// Completion note as base64-encoded Yjs binary blob (XmlFragment).
+    ///
+    /// Only populated by curated template specs (`template::spec`) for
+    /// pre-completed sample items that demonstrate the knowledge-capture flow
+    /// (e.g. a Cancelled item with a filled "why"). The space→template
+    /// serializer deliberately does NOT carry completion notes — they are
+    /// user-authored history, not shape. At instantiation the paired
+    /// `completion_prompt` snapshot is derived from the item's
+    /// completion-state label value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_note_yjs: Option<String>,
 }
 
 /// A template comment (v3). Identity-bound state is reduced to a display
@@ -445,6 +456,7 @@ mod tests {
             description_yjs: Some("base64encodedblob".into()),
             attachment_ids: vec![],
             comments: vec![],
+            completion_note_yjs: None,
         };
 
         let json = serde_json::to_string(&item).unwrap();

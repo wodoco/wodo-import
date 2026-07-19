@@ -6,7 +6,9 @@
 //! collaboration docs).
 
 pub mod instantiator;
+pub mod spec;
 pub mod types;
 
 pub use instantiator::{instantiate_template, DocumentManifestEntry, InstantiationResult};
+pub use spec::{spec_to_template_content, TemplateSpec};
 pub use types::{TemplateAttachment, TemplateContent};

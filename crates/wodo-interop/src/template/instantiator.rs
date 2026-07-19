@@ -155,7 +155,13 @@ pub fn instantiate_template(
         }
 
         // Views
-        build_views(&mut txn, &config, &content.views, &clean_filters);
+        build_views(
+            &mut txn,
+            &config,
+            &content.views,
+            &clean_filters,
+            created_by,
+        );
 
         // Items (descriptions may contain docEmbed/attachment refs → remap)
         build_items(
@@ -478,10 +484,12 @@ pub(crate) fn build_views(
     config: &yrs::MapRef,
     views: &TemplateViews,
     filter_transform: &dyn Fn(&str) -> Option<String>,
+    created_by: &str,
 ) {
     let views_map: yrs::MapRef = config.insert(txn, "shared_views", MapPrelim::default());
     let views_order: yrs::ArrayRef =
         config.insert(txn, "shared_views_order", ArrayPrelim::default());
+    let now = Utc::now().to_rfc3339();
 
     for id in &views.order {
         if let Some(view_def) = views.definitions.get(id) {
@@ -555,6 +563,21 @@ pub(crate) fn build_views(
                 );
             }
 
+            // The client's SavedView projection REQUIRES created_by +
+            // created_at — without them the view fails to decode and is
+            // silently dropped from the UI. Stamp the instantiating user,
+            // like build_items does.
+            view.insert(
+                txn,
+                Arc::<str>::from("created_by"),
+                Any::String(Arc::from(created_by)),
+            );
+            view.insert(
+                txn,
+                Arc::<str>::from("created_at"),
+                Any::String(Arc::from(now.as_str())),
+            );
+
             views_order.push_back(txn, Any::String(Arc::from(view_def.id.as_str())));
         }
     }
@@ -606,6 +629,23 @@ fn build_items(
     let items_map = txn.get_or_insert_map("items");
     let items_order: yrs::ArrayRef = txn.get_or_insert_array("items_order");
     let now = Utc::now().to_rfc3339();
+
+    // value_id → non-empty completion prompt, for deriving the
+    // completion_prompt snapshot on pre-completed curated items
+    // (see TemplateItem::completion_note_yjs).
+    let prompt_by_value: HashMap<&str, &str> = content
+        .labels
+        .definitions
+        .values()
+        .flat_map(|def| def.values.values())
+        .filter(|v| v.is_completion_state)
+        .filter_map(|v| {
+            v.completion_prompt
+                .as_deref()
+                .filter(|p| !p.is_empty())
+                .map(|p| (v.id.as_str(), p))
+        })
+        .collect();
 
     for template_item in &content.items {
         let id = &template_item.id;
@@ -691,6 +731,28 @@ fn build_items(
             let desc: yrs::XmlFragmentRef =
                 item.insert(txn, "description", XmlFragmentPrelim::default());
             let _ = decode_base64_to_xml_fragment(desc_b64, "content", txn, &desc, blob_uuid_map);
+        }
+
+        // Completion note (curated specs only) — written together with the
+        // completion_prompt snapshot derived from the item's completion-state
+        // label value. Without a prompt the note section is invisible in the
+        // UI, so skip both unless one resolves.
+        if let Some(ref note_b64) = template_item.completion_note_yjs {
+            let prompt = template_item
+                .labels
+                .values()
+                .find_map(|value_id| prompt_by_value.get(value_id.as_str()));
+            if let Some(prompt) = prompt {
+                item.insert(
+                    txn,
+                    Arc::<str>::from("completion_prompt"),
+                    Any::String(Arc::from(*prompt)),
+                );
+                let note: yrs::XmlFragmentRef =
+                    item.insert(txn, "completion_note", XmlFragmentPrelim::default());
+                let _ =
+                    decode_base64_to_xml_fragment(note_b64, "content", txn, &note, blob_uuid_map);
+            }
         }
 
         // Explicit attachments Y.Array — rebuilt from the manifest with
@@ -1209,6 +1271,7 @@ mod tests {
                     })),
                     attachment_ids: vec![],
                     comments: vec![],
+                    completion_note_yjs: None,
                 },
                 TemplateItem {
                     id: "item-2".into(),
@@ -1223,6 +1286,7 @@ mod tests {
                     description_yjs: None,
                     attachment_ids: vec![],
                     comments: vec![],
+                    completion_note_yjs: None,
                 },
             ],
             documents: vec![TemplateDocument {
@@ -1761,6 +1825,21 @@ mod tests {
                 assert_eq!(s.to_string(), "w");
             }
             _ => panic!("zoom_level missing"),
+        }
+
+        // created_by/created_at are REQUIRED by the client's SavedView
+        // projection — a view without them is silently dropped from the UI.
+        match view.get(&txn, "created_by") {
+            Some(yrs::Out::Any(yrs::Any::String(s))) => {
+                assert_eq!(s.to_string(), "user-123");
+            }
+            _ => panic!("created_by missing — client would drop this view"),
+        }
+        match view.get(&txn, "created_at") {
+            Some(yrs::Out::Any(yrs::Any::String(s))) => {
+                assert!(!s.is_empty());
+            }
+            _ => panic!("created_at missing — client would drop this view"),
         }
     }
 

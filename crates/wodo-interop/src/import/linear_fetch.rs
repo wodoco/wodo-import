@@ -24,7 +24,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::truncate;
+use super::{attachment_too_large, truncate};
 use crate::export::package::SpaceExportZip;
 use crate::import::convert::linear::{
     self, LinearComment, LinearCycle, LinearDocument, LinearIssue, LinearLabelRef, LinearProject,
@@ -827,10 +827,14 @@ async fn download_attachment(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    resp.bytes()
-        .await
-        .map(|b| b.to_vec())
-        .map_err(|e| e.to_string())
+    if let Some(reason) = resp.content_length().and_then(attachment_too_large) {
+        return Err(reason);
+    }
+    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    if let Some(reason) = attachment_too_large(bytes.len() as u64) {
+        return Err(reason);
+    }
+    Ok(bytes.to_vec())
 }
 
 // =============================================================================
