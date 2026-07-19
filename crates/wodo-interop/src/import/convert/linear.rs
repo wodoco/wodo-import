@@ -19,19 +19,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use base64::Engine as _;
 use serde::Deserialize;
 use uuid::Uuid;
-use yrs::{Doc, ReadTxn, StateVector, Transact, WriteTxn};
 
 use crate::export::types::{
     ExportAttachment, ExportComment, ExportCycle, ExportDocument, ExportItem, ExportMilestoneDef,
     ExportMilestones, ExportSpaceMetadata, ExportUser, SpaceExport,
 };
-use crate::markdown::write_markdown_to_fragment;
-use crate::template::types::{
-    TemplateLabelDef, TemplateLabelValue, TemplateLabels, TemplateViewDef, TemplateViews,
-};
+use crate::template::types::{TemplateLabelDef, TemplateLabelValue, TemplateLabels, TemplateViews};
+
+use super::common::{board_view, guess_content_type, markdown_to_content_yjs, slugify};
 
 /// Fixed namespace for all v5 ids minted by this converter. A stable, arbitrary
 /// constant so the derived ids are reproducible across builds.
@@ -288,32 +285,6 @@ fn det_id(kind: &str, linear_id: &str) -> String {
 }
 
 // =============================================================================
-// Markdown → description_yjs (no shared helper exists; mirror make_desc_blob
-// but use the production markdown parser for full fidelity)
-// =============================================================================
-
-/// Encode markdown as the base64 Yjs rich-text blob the import builder expects
-/// for `*_yjs` fields: a Yjs update whose root `XmlFragment` named `"content"`
-/// holds the parsed Tiptap tree. Returns `None` for empty/whitespace input
-/// (the serializer skips empty fragments).
-fn markdown_to_content_yjs(markdown: &str) -> Option<String> {
-    if markdown.trim().is_empty() {
-        return None;
-    }
-    let doc = Doc::new();
-    {
-        let mut txn = doc.transact_mut();
-        let frag = txn.get_or_insert_xml_fragment("content");
-        write_markdown_to_fragment(&mut txn, &frag, markdown, None);
-    }
-    let bytes = {
-        let txn = doc.transact();
-        txn.encode_state_as_update_v1(&StateVector::default())
-    };
-    Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
-}
-
-// =============================================================================
 // Inline image extraction + URL rewrite
 // =============================================================================
 
@@ -434,30 +405,6 @@ fn filename_for_url(url: &str, label: Option<&str>) -> String {
     } else {
         last_seg.to_string()
     }
-}
-
-/// Guess a MIME type from a filename extension; default to octet-stream.
-fn guess_content_type(filename: &str) -> String {
-    let ext = filename
-        .rsplit('.')
-        .next()
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "tiff" | "tif" => "image/tiff",
-        "mp4" => "video/mp4",
-        "mov" | "m4v" => "video/quicktime",
-        "webm" => "video/webm",
-        "pdf" => "application/pdf",
-        _ => "application/octet-stream",
-    }
-    .to_string()
 }
 
 // =============================================================================
@@ -1288,41 +1235,19 @@ fn build_views(status_label_id: &str, has_cycles: bool) -> TemplateViews {
     let mut definitions = HashMap::new();
 
     let by_status_id = det_id("view", "by-status");
-    order.push(by_status_id.clone());
     definitions.insert(
         by_status_id.clone(),
-        TemplateViewDef {
-            id: by_status_id.clone(),
-            name: "By Status".to_string(),
-            content_type: "items".to_string(),
-            view_type: "board".to_string(),
-            column_grouping: Some(status_label_id.to_string()),
-            row_grouping: None,
-            sort_order: "0".to_string(),
-            show_archived: false,
-            filters: None,
-            zoom_level: None,
-        },
+        board_view(&by_status_id, "By Status", status_label_id, "0"),
     );
+    order.push(by_status_id);
 
     if has_cycles {
         let by_cycle_id = det_id("view", "by-cycle");
-        order.push(by_cycle_id.clone());
         definitions.insert(
             by_cycle_id.clone(),
-            TemplateViewDef {
-                id: by_cycle_id.clone(),
-                name: "By Cycle".to_string(),
-                content_type: "items".to_string(),
-                view_type: "board".to_string(),
-                column_grouping: Some("cycle".to_string()),
-                row_grouping: None,
-                sort_order: "1".to_string(),
-                show_archived: false,
-                filters: None,
-                zoom_level: None,
-            },
+            board_view(&by_cycle_id, "By Cycle", "cycle", "1"),
         );
+        order.push(by_cycle_id);
     }
 
     TemplateViews { order, definitions }
@@ -1331,26 +1256,6 @@ fn build_views(status_label_id: &str, has_cycles: bool) -> TemplateViews {
 // =============================================================================
 // Small helpers
 // =============================================================================
-
-fn slugify(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    let mut last_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !slug.is_empty() {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_end_matches('-').to_string();
-    if trimmed.is_empty() {
-        "space".to_string()
-    } else {
-        trimmed
-    }
-}
 
 fn cycle_name(cy: &LinearCycle) -> String {
     if let Some(name) = &cy.name {
@@ -1395,6 +1300,8 @@ fn priority_color(level: i64) -> String {
 mod tests {
     use super::*;
     use crate::import::{build_space_from_export, ImportMaps};
+    use base64::Engine as _;
+    use yrs::{ReadTxn, Transact};
 
     const NEW_SPACE: &str = "bbbbbbbb-0000-0000-0000-000000000002";
     const IMPORTER: &str = "cccccccc-0000-0000-0000-000000000003";

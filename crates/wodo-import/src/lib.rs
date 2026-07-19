@@ -55,14 +55,7 @@ pub async fn run(opts: RunOpts) -> Result<()> {
     let api_key = std::env::var("LINEAR_API_KEY")
         .context("LINEAR_API_KEY is not set (source .env or export it)")?;
 
-    let resume = load_cursors(opts.state_dir.as_deref())?;
-    if !resume.is_empty() {
-        eprintln!(
-            "Resuming from {} saved cursor(s) in {}",
-            resume.len(),
-            state_path(opts.state_dir.as_deref().unwrap()).display()
-        );
-    }
+    let (resume, checkpoint) = cursor_state(opts.state_dir.as_deref(), CURSORS_FILE)?;
 
     let fetch_opts = LinearImportOptions {
         team_key: opts.team.clone(),
@@ -74,17 +67,6 @@ pub async fn run(opts: RunOpts) -> Result<()> {
         seed_page_size: opts.seed_page_size,
         complexity_target: opts.complexity_target,
         max_page_size: opts.max_page_size,
-    };
-
-    // Checkpoint closure: persist each (stream → cursor) so a crash resumes.
-    // Keeps the running map in this scope; the fetcher calls it after each page.
-    let state_dir = opts.state_dir.clone();
-    let mut cursors = resume.clone();
-    let checkpoint = move |stream: &str, cursor: &str| {
-        cursors.insert(stream.to_string(), cursor.to_string());
-        if let Err(e) = save_cursors(state_dir.as_deref(), &cursors) {
-            eprintln!("warning: could not checkpoint cursors: {e:#}");
-        }
     };
 
     let client = http_client()?;
@@ -105,11 +87,11 @@ pub async fn run(opts: RunOpts) -> Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-        println!("{}", output.summary);
-        print_warnings(&output.warnings);
-        println!(
-            "\nDry run: fetched and converted {} bytes of ZIP (not written).",
-            output.bytes_written
+        report(
+            &output.summary,
+            &output.warnings,
+            output.bytes_written,
+            None,
         );
         return Ok(());
     }
@@ -123,12 +105,11 @@ pub async fn run(opts: RunOpts) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    println!("{}", output.summary);
-    print_warnings(&output.warnings);
-    println!(
-        "\nWrote {} ({} bytes)",
-        out_path.display(),
-        output.bytes_written
+    report(
+        &output.summary,
+        &output.warnings,
+        output.bytes_written,
+        Some(&out_path),
     );
 
     // A completed run's cursors are stale; leave them for the user to inspect
@@ -170,29 +151,12 @@ pub async fn run_jira(opts: JiraRunOpts) -> Result<()> {
         .filter(|u| !u.is_empty())
         .context("no Jira base URL: pass --base-url or set JIRA_BASE_URL")?;
 
-    let resume = load_jira_cursors(opts.state_dir.as_deref())?;
-    if !resume.is_empty() {
-        eprintln!(
-            "Resuming from saved page token in {}",
-            jira_state_path(opts.state_dir.as_deref().unwrap()).display()
-        );
-    }
+    let (resume, checkpoint) = cursor_state(opts.state_dir.as_deref(), JIRA_CURSORS_FILE)?;
 
     let fetch_opts = JiraImportOptions {
         project_key: opts.project.clone(),
         base_url,
         page_size: opts.page_size,
-    };
-
-    // Checkpoint closure: persist the latest (stream → token) so a crash can
-    // resume. Jira page tokens may be short-lived, so this is best-effort.
-    let state_dir = opts.state_dir.clone();
-    let mut cursors = resume.clone();
-    let checkpoint = move |stream: &str, token: &str| {
-        cursors.insert(stream.to_string(), token.to_string());
-        if let Err(e) = save_jira_cursors(state_dir.as_deref(), &cursors) {
-            eprintln!("warning: could not checkpoint Jira token: {e:#}");
-        }
     };
 
     let client = http_client()?;
@@ -213,11 +177,11 @@ pub async fn run_jira(opts: JiraRunOpts) -> Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-        println!("{}", output.summary);
-        print_warnings(&output.warnings);
-        println!(
-            "\nDry run: fetched and converted {} bytes of ZIP (not written).",
-            output.bytes_written
+        report(
+            &output.summary,
+            &output.warnings,
+            output.bytes_written,
+            None,
         );
         return Ok(());
     }
@@ -238,12 +202,11 @@ pub async fn run_jira(opts: JiraRunOpts) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!(e))?;
 
-    println!("{}", output.summary);
-    print_warnings(&output.warnings);
-    println!(
-        "\nWrote {} ({} bytes)",
-        out_path.display(),
-        output.bytes_written
+    report(
+        &output.summary,
+        &output.warnings,
+        output.bytes_written,
+        Some(&out_path),
     );
 
     Ok(())
@@ -278,31 +241,12 @@ pub async fn run_trello(opts: TrelloRunOpts) -> Result<()> {
     let token = std::env::var("TRELLO_API_TOKEN")
         .context("TRELLO_API_TOKEN is not set (source .env or export it)")?;
 
-    let resume = load_cursors_at(
-        opts.state_dir
-            .as_deref()
-            .map(|d| d.join(TRELLO_CURSORS_FILE)),
-    )?;
-    if !resume.is_empty() {
-        eprintln!("Resuming from {} saved cursor(s)", resume.len());
-    }
+    let (resume, checkpoint) = cursor_state(opts.state_dir.as_deref(), TRELLO_CURSORS_FILE)?;
 
     let fetch_opts = TrelloImportOptions {
         board: opts.board.clone(),
         base_url: opts.base_url.clone(),
         page_size: opts.page_size,
-    };
-
-    let state_path = opts
-        .state_dir
-        .as_deref()
-        .map(|d| d.join(TRELLO_CURSORS_FILE));
-    let mut cursors = resume.clone();
-    let checkpoint = move |stream: &str, cursor: &str| {
-        cursors.insert(stream.to_string(), cursor.to_string());
-        if let Err(e) = save_cursors_at(state_path.as_deref(), &cursors) {
-            eprintln!("warning: could not checkpoint cursors: {e:#}");
-        }
     };
 
     let client = http_client()?;
@@ -324,11 +268,11 @@ pub async fn run_trello(opts: TrelloRunOpts) -> Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-        println!("{}", output.summary);
-        print_warnings(&output.warnings);
-        println!(
-            "\nDry run: fetched and converted {} bytes of ZIP (not written).",
-            output.bytes_written
+        report(
+            &output.summary,
+            &output.warnings,
+            output.bytes_written,
+            None,
         );
         return Ok(());
     }
@@ -349,12 +293,11 @@ pub async fn run_trello(opts: TrelloRunOpts) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!(e))?;
 
-    println!("{}", output.summary);
-    print_warnings(&output.warnings);
-    println!(
-        "\nWrote {} ({} bytes)",
-        out_path.display(),
-        output.bytes_written
+    report(
+        &output.summary,
+        &output.warnings,
+        output.bytes_written,
+        Some(&out_path),
     );
 
     Ok(())
@@ -385,33 +328,12 @@ pub async fn run_asana(opts: AsanaRunOpts) -> Result<()> {
     let pat = std::env::var("ASANA_ACCESS_TOKEN")
         .context("ASANA_ACCESS_TOKEN is not set (source .env or export it)")?;
 
-    let resume = load_cursors_at(
-        opts.state_dir
-            .as_deref()
-            .map(|d| d.join(ASANA_CURSORS_FILE)),
-    )?;
-    if !resume.is_empty() {
-        eprintln!("Resuming from {} saved cursor(s)", resume.len());
-    }
+    let (resume, checkpoint) = cursor_state(opts.state_dir.as_deref(), ASANA_CURSORS_FILE)?;
 
     let fetch_opts = AsanaImportOptions {
         project: opts.project.clone(),
         base_url: opts.base_url.clone(),
         page_size: opts.page_size,
-    };
-
-    // Offset tokens expire, so this checkpoint is best-effort (Jira precedent):
-    // a stale token just restarts the task stream from the beginning.
-    let state_path = opts
-        .state_dir
-        .as_deref()
-        .map(|d| d.join(ASANA_CURSORS_FILE));
-    let mut cursors = resume.clone();
-    let checkpoint = move |stream: &str, cursor: &str| {
-        cursors.insert(stream.to_string(), cursor.to_string());
-        if let Err(e) = save_cursors_at(state_path.as_deref(), &cursors) {
-            eprintln!("warning: could not checkpoint cursors: {e:#}");
-        }
     };
 
     let client = http_client()?;
@@ -432,11 +354,11 @@ pub async fn run_asana(opts: AsanaRunOpts) -> Result<()> {
         )
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
-        println!("{}", output.summary);
-        print_warnings(&output.warnings);
-        println!(
-            "\nDry run: fetched and converted {} bytes of ZIP (not written).",
-            output.bytes_written
+        report(
+            &output.summary,
+            &output.warnings,
+            output.bytes_written,
+            None,
         );
         return Ok(());
     }
@@ -449,12 +371,11 @@ pub async fn run_asana(opts: AsanaRunOpts) -> Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
 
-    println!("{}", output.summary);
-    print_warnings(&output.warnings);
-    println!(
-        "\nWrote {} ({} bytes)",
-        out_path.display(),
-        output.bytes_written
+    report(
+        &output.summary,
+        &output.warnings,
+        output.bytes_written,
+        Some(&out_path),
     );
 
     Ok(())
@@ -491,6 +412,52 @@ fn save_cursors_at(
     Ok(())
 }
 
+/// Per-stream resume cursors (stream name → last cursor/token).
+type Cursors = HashMap<String, String>;
+
+/// Load one source's saved cursors and build the checkpoint closure that
+/// persists them after each fetched page. `file` is the per-source filename
+/// under `state_dir`; without a state dir there is nothing to resume and
+/// checkpointing is a no-op. Saving is best-effort — some sources' tokens
+/// expire, and a stale token just restarts the affected stream.
+fn cursor_state(
+    state_dir: Option<&std::path::Path>,
+    file: &str,
+) -> Result<(Cursors, impl FnMut(&str, &str))> {
+    let path = state_dir.map(|d| d.join(file));
+    let resume = load_cursors_at(path.clone())?;
+    if let Some(p) = path.as_deref() {
+        if !resume.is_empty() {
+            eprintln!(
+                "Resuming from {} saved cursor(s) in {}",
+                resume.len(),
+                p.display()
+            );
+        }
+    }
+    let mut cursors = resume.clone();
+    let checkpoint = move |stream: &str, cursor: &str| {
+        cursors.insert(stream.to_string(), cursor.to_string());
+        if let Err(e) = save_cursors_at(path.as_deref(), &cursors) {
+            eprintln!("warning: could not checkpoint cursors: {e:#}");
+        }
+    };
+    Ok((resume, checkpoint))
+}
+
+/// Print a run's summary, warnings, and outcome line (dry run when no output
+/// path was written).
+fn report(summary: &str, warnings: &[String], bytes_written: u64, wrote: Option<&std::path::Path>) {
+    println!("{summary}");
+    print_warnings(warnings);
+    match wrote {
+        None => {
+            println!("\nDry run: fetched and converted {bytes_written} bytes of ZIP (not written).")
+        }
+        Some(path) => println!("\nWrote {} ({bytes_written} bytes)", path.display()),
+    }
+}
+
 /// Shared HTTP client. A connect timeout avoids hanging forever on a dead host;
 /// downloads themselves are left untimed (attachments can be large + slow).
 fn http_client() -> Result<reqwest::Client> {
@@ -508,38 +475,4 @@ fn print_warnings(warnings: &[String]) {
             eprintln!("  - {w}");
         }
     }
-}
-
-fn state_path(dir: &std::path::Path) -> PathBuf {
-    dir.join(CURSORS_FILE)
-}
-
-fn jira_state_path(dir: &std::path::Path) -> PathBuf {
-    dir.join(JIRA_CURSORS_FILE)
-}
-
-/// Load the Jira resume token from `state_dir/jira-cursors.json` if present.
-fn load_jira_cursors(state_dir: Option<&std::path::Path>) -> Result<HashMap<String, String>> {
-    load_cursors_at(state_dir.map(jira_state_path))
-}
-
-/// Write the Jira resume token to `state_dir/jira-cursors.json` (creating the dir).
-fn save_jira_cursors(
-    state_dir: Option<&std::path::Path>,
-    cursors: &HashMap<String, String>,
-) -> Result<()> {
-    save_cursors_at(state_dir.map(jira_state_path).as_deref(), cursors)
-}
-
-/// Load resume cursors from `state_dir/cursors.json` if present.
-fn load_cursors(state_dir: Option<&std::path::Path>) -> Result<HashMap<String, String>> {
-    load_cursors_at(state_dir.map(state_path))
-}
-
-/// Write resume cursors to `state_dir/cursors.json` (creating the dir).
-fn save_cursors(
-    state_dir: Option<&std::path::Path>,
-    cursors: &HashMap<String, String>,
-) -> Result<()> {
-    save_cursors_at(state_dir.map(state_path).as_deref(), cursors)
 }

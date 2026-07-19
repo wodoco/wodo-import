@@ -7,6 +7,8 @@
 //! `ExportAttachment` metadata plus an `attachment id → original URL` map that
 //! a separate fetcher resolves later.
 
+mod common;
+
 pub mod adf;
 pub mod asana;
 pub mod asana_html;

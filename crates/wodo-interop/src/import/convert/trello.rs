@@ -23,18 +23,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use base64::Engine as _;
 use serde::Deserialize;
 use uuid::Uuid;
-use yrs::{Doc, ReadTxn, StateVector, Transact, WriteTxn};
 
 use crate::export::types::{
     ExportAttachment, ExportComment, ExportItem, ExportMilestones, ExportSpaceMetadata, ExportUser,
     SpaceExport,
 };
-use crate::markdown::write_markdown_to_fragment;
-use crate::template::types::{
-    TemplateLabelDef, TemplateLabelValue, TemplateLabels, TemplateViewDef, TemplateViews,
+use crate::template::types::{TemplateLabelDef, TemplateLabelValue, TemplateLabels, TemplateViews};
+
+use super::common::{
+    board_view, date_part, guess_content_type, is_completion_name, markdown_to_content_yjs, slugify,
 };
 
 /// Fixed namespace for all v5 ids minted by this converter ("Trello_wodo_cnvt").
@@ -299,30 +298,6 @@ pub fn created_at_from_id(id: &str) -> Option<String> {
     chrono::DateTime::from_timestamp(secs as i64, 0).map(|dt| dt.to_rfc3339())
 }
 
-/// Whether a list name reads as a completion state. Trello has no status
-/// semantics, so this heuristic is all we have; a miss is a one-click
-/// post-import fix in label settings.
-fn is_completion_name(name: &str) -> bool {
-    let n = name.trim().to_lowercase();
-    [
-        "done",
-        "complete",
-        "completed",
-        "finished",
-        "shipped",
-        "released",
-        "closed",
-        "live",
-        "deployed",
-        "klaar",
-        "fertig",
-        "terminé",
-        "termine",
-    ]
-    .iter()
-    .any(|w| n == *w || n.starts_with(&format!("{w} ")) || n.ends_with(&format!(" {w}")))
-}
-
 /// Trello's fixed label palette → Wodo hex. `_light`/`_dark` variants map to
 /// the base color; unknown/absent colors go gray.
 fn trello_color_hex(color: Option<&str>) -> String {
@@ -370,70 +345,6 @@ fn label_value_name(l: &TrelloLabel) -> String {
         }
         _ => "Unnamed".to_string(),
     }
-}
-
-/// "YYYY-MM-DD" from a Trello datetime ("2026-07-20T17:00:00.000Z").
-fn date_part(dt: &str) -> String {
-    dt.split('T').next().unwrap_or(dt).to_string()
-}
-
-/// Guess a MIME type from a filename extension (Linear-converter parity).
-fn guess_content_type(filename: &str) -> String {
-    let ext = filename.rsplit('.').next().unwrap_or("").to_lowercase();
-    match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "bmp" => "image/bmp",
-        "tif" | "tiff" => "image/tiff",
-        "mp4" => "video/mp4",
-        "mov" | "m4v" => "video/quicktime",
-        "webm" => "video/webm",
-        "pdf" => "application/pdf",
-        _ => "application/octet-stream",
-    }
-    .to_string()
-}
-
-fn slugify(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    let mut last_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !slug.is_empty() {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_end_matches('-').to_string();
-    if trimmed.is_empty() {
-        "space".to_string()
-    } else {
-        trimmed
-    }
-}
-
-/// Encode markdown as the base64 Yjs rich-text blob (`*_yjs` fields). Returns
-/// `None` for empty/whitespace input.
-fn markdown_to_content_yjs(markdown: &str) -> Option<String> {
-    if markdown.trim().is_empty() {
-        return None;
-    }
-    let doc = Doc::new();
-    {
-        let mut txn = doc.transact_mut();
-        let frag = txn.get_or_insert_xml_fragment("content");
-        write_markdown_to_fragment(&mut txn, &frag, markdown, None);
-    }
-    let bytes = {
-        let txn = doc.transact();
-        txn.encode_state_as_update_v1(&StateVector::default())
-    };
-    Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
 }
 
 // =============================================================================
@@ -1127,26 +1038,16 @@ fn build_labels(src: &TrelloBoardData, warnings: &mut Vec<String>) -> LabelBuild
 // =============================================================================
 
 fn build_views(status_label_id: &str) -> TemplateViews {
-    let mut order = Vec::new();
-    let mut definitions = HashMap::new();
     let by_status_id = det_id("view", "by-status");
-    order.push(by_status_id.clone());
+    let mut definitions = HashMap::new();
     definitions.insert(
         by_status_id.clone(),
-        TemplateViewDef {
-            id: by_status_id.clone(),
-            name: "By Status".to_string(),
-            content_type: "items".to_string(),
-            view_type: "board".to_string(),
-            column_grouping: Some(status_label_id.to_string()),
-            row_grouping: None,
-            sort_order: "0".to_string(),
-            show_archived: false,
-            filters: None,
-            zoom_level: None,
-        },
+        board_view(&by_status_id, "By Status", status_label_id, "0"),
     );
-    TemplateViews { order, definitions }
+    TemplateViews {
+        order: vec![by_status_id],
+        definitions,
+    }
 }
 
 // =============================================================================

@@ -448,10 +448,6 @@ fn build_discussions_doc(
     let mut txn = doc.transact_mut();
     let discussions_map = txn.get_or_insert_map("discussions");
 
-    fn set_str(txn: &mut yrs::TransactionMut, m: &yrs::MapRef, k: &str, v: &str) {
-        m.insert(txn, Arc::<str>::from(k), Any::String(Arc::from(v)));
-    }
-
     for disc in discussions {
         let dmap: yrs::MapRef =
             discussions_map.insert(&mut txn, disc.id.as_str(), MapPrelim::default());
@@ -613,10 +609,6 @@ fn write_item(
     let items_order: yrs::ArrayRef = txn.get_or_insert_array("items_order");
 
     let ymap: yrs::MapRef = items_map.insert(txn, item.id.as_str(), MapPrelim::default());
-    fn set_str(txn: &mut yrs::TransactionMut, m: &yrs::MapRef, k: &str, v: &str) {
-        m.insert(txn, Arc::<str>::from(k), Any::String(Arc::from(v)));
-    }
-
     set_str(txn, &ymap, "id", &item.id);
     set_str(txn, &ymap, "title", &item.title);
 
@@ -751,6 +743,11 @@ fn write_item(
     items_order.push_back(txn, Any::String(Arc::from(item.id.as_str())));
 }
 
+/// Insert a string value into a Yjs map.
+fn set_str(txn: &mut yrs::TransactionMut, m: &yrs::MapRef, k: &str, v: &str) {
+    m.insert(txn, Arc::<str>::from(k), Any::String(Arc::from(v)));
+}
+
 /// RFC 3339 timestamp string → epoch millis (the internal `archived_at`
 /// representation on items).
 fn parse_rfc3339_millis(s: &str) -> Option<i64> {
@@ -833,10 +830,6 @@ fn write_comment(
     unmapped_authors: &mut HashSet<String>,
 ) {
     let cmap: yrs::MapRef = item_threads.insert(txn, comment.id.as_str(), MapPrelim::default());
-    fn set_str(txn: &mut yrs::TransactionMut, m: &yrs::MapRef, k: &str, v: &str) {
-        m.insert(txn, Arc::<str>::from(k), Any::String(Arc::from(v)));
-    }
-
     set_str(txn, &cmap, "id", &comment.id);
     set_str(txn, &cmap, "item_id", item_id);
 
@@ -921,10 +914,6 @@ fn build_assignee_cache(
     maps: &ImportMaps,
     now_str: &str,
 ) {
-    fn set_str(txn: &mut yrs::TransactionMut, m: &yrs::MapRef, k: &str, v: &str) {
-        m.insert(txn, Arc::<str>::from(k), Any::String(Arc::from(v)));
-    }
-
     let cache: yrs::MapRef = config.insert(txn, "assignee_cache", MapPrelim::default());
 
     let users: yrs::MapRef = cache.insert(txn, "users", MapPrelim::default());
@@ -1141,9 +1130,6 @@ fn build_documents_metadata(
             continue;
         };
         let dmap: yrs::MapRef = docs_map.insert(txn, new_id.as_str(), MapPrelim::default());
-        fn set_str(txn: &mut yrs::TransactionMut, m: &yrs::MapRef, k: &str, v: &str) {
-            m.insert(txn, Arc::<str>::from(k), Any::String(Arc::from(v)));
-        }
         set_str(txn, &dmap, "id", new_id);
         set_str(txn, &dmap, "title", &doc.title);
         let labels: yrs::MapRef = dmap.insert(txn, "labels", MapPrelim::default());

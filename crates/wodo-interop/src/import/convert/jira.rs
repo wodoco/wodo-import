@@ -21,20 +21,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use base64::Engine as _;
 use serde::Deserialize;
 use uuid::Uuid;
-use yrs::{Doc, ReadTxn, StateVector, Transact, WriteTxn};
 
 use crate::export::types::{
     ExportAttachment, ExportComment, ExportCycle, ExportItem, ExportMilestoneDef, ExportMilestones,
     ExportSpaceMetadata, ExportUser, SpaceExport,
 };
 use crate::import::convert::adf::adf_to_markdown;
-use crate::markdown::write_markdown_to_fragment;
-use crate::template::types::{
-    TemplateLabelDef, TemplateLabelValue, TemplateLabels, TemplateViewDef, TemplateViews,
-};
+use crate::template::types::{TemplateLabelDef, TemplateLabelValue, TemplateLabels, TemplateViews};
+
+use super::common::{board_view, markdown_to_content_yjs, slugify};
 
 /// Fixed namespace for all v5 ids minted by this converter. A stable, arbitrary
 /// constant so derived ids are reproducible across builds.
@@ -305,29 +302,6 @@ pub struct JiraConversion {
 /// entity kinds that share a source id never collide.
 fn det_id(kind: &str, jira_id: &str) -> String {
     Uuid::new_v5(&NS_JIRA, format!("{kind}:{jira_id}").as_bytes()).to_string()
-}
-
-// =============================================================================
-// Markdown → description_yjs (mirrors linear::markdown_to_content_yjs)
-// =============================================================================
-
-/// Encode markdown as the base64 Yjs rich-text blob the import builder expects
-/// for `*_yjs` fields. Returns `None` for empty/whitespace input.
-fn markdown_to_content_yjs(markdown: &str) -> Option<String> {
-    if markdown.trim().is_empty() {
-        return None;
-    }
-    let doc = Doc::new();
-    {
-        let mut txn = doc.transact_mut();
-        let frag = txn.get_or_insert_xml_fragment("content");
-        write_markdown_to_fragment(&mut txn, &frag, markdown, None);
-    }
-    let bytes = {
-        let txn = doc.transact();
-        txn.encode_state_as_update_v1(&StateVector::default())
-    };
-    Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
 }
 
 // =============================================================================
@@ -1294,41 +1268,19 @@ fn build_views(status_label_id: &str, has_sprints: bool) -> TemplateViews {
     let mut definitions = HashMap::new();
 
     let by_status_id = det_id("view", "by-status");
-    order.push(by_status_id.clone());
     definitions.insert(
         by_status_id.clone(),
-        TemplateViewDef {
-            id: by_status_id.clone(),
-            name: "By Status".to_string(),
-            content_type: "items".to_string(),
-            view_type: "board".to_string(),
-            column_grouping: Some(status_label_id.to_string()),
-            row_grouping: None,
-            sort_order: "0".to_string(),
-            show_archived: false,
-            filters: None,
-            zoom_level: None,
-        },
+        board_view(&by_status_id, "By Status", status_label_id, "0"),
     );
+    order.push(by_status_id);
 
     if has_sprints {
         let by_sprint_id = det_id("view", "by-sprint");
-        order.push(by_sprint_id.clone());
         definitions.insert(
             by_sprint_id.clone(),
-            TemplateViewDef {
-                id: by_sprint_id.clone(),
-                name: "By Sprint".to_string(),
-                content_type: "items".to_string(),
-                view_type: "board".to_string(),
-                column_grouping: Some("cycle".to_string()),
-                row_grouping: None,
-                sort_order: "1".to_string(),
-                show_archived: false,
-                filters: None,
-                zoom_level: None,
-            },
+            board_view(&by_sprint_id, "By Sprint", "cycle", "1"),
         );
+        order.push(by_sprint_id);
     }
 
     TemplateViews { order, definitions }
@@ -1410,26 +1362,6 @@ fn priority_color(id: &str) -> String {
     .to_string()
 }
 
-fn slugify(name: &str) -> String {
-    let mut slug = String::with_capacity(name.len());
-    let mut last_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if !last_dash && !slug.is_empty() {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_end_matches('-').to_string();
-    if trimmed.is_empty() {
-        "space".to_string()
-    } else {
-        trimmed
-    }
-}
-
 // =============================================================================
 // Tests
 // =============================================================================
@@ -1439,6 +1371,7 @@ mod tests {
     use super::*;
     use crate::import::{build_space_from_export, ImportMaps};
     use serde_json::json;
+    use yrs::{ReadTxn, Transact};
 
     const NEW_SPACE: &str = "bbbbbbbb-0000-0000-0000-000000000002";
     const IMPORTER: &str = "cccccccc-0000-0000-0000-000000000003";
