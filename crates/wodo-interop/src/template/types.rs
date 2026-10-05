@@ -185,6 +185,11 @@ pub struct TemplateViewDef {
     pub filters: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zoom_level: Option<String>,
+    /// Table views: the columns after ID and Title, in the client's URL
+    /// `cols` format (built-in codes and compact label UUIDs). Label ids
+    /// survive template, export and import unchanged, so it is copied as-is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_columns: Option<String>,
 }
 
 /// A template item with dates as offsets from T=0

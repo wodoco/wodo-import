@@ -13,7 +13,7 @@
 use super::types::*;
 use base64::Engine;
 use chrono::{NaiveDate, Utc};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use yrs::types::map::MapPrelim;
 use yrs::updates::decoder::Decode;
@@ -163,10 +163,13 @@ pub fn instantiate_template(
             created_by,
         );
 
+        let refs = TemplateRefs::of(content);
+
         // Items (descriptions may contain docEmbed/attachment refs → remap)
         build_items(
             &mut txn,
             content,
+            &refs,
             start_date,
             created_by,
             &blob_uuid_map,
@@ -174,7 +177,7 @@ pub fn instantiate_template(
         );
 
         // Documents (metadata only — content is in separate docs, uses new UUIDs)
-        build_documents(&mut txn, content, created_by, &doc_id_map);
+        build_documents(&mut txn, content, &refs, created_by, &doc_id_map);
 
         // Overview — restore from binary blob (may contain docEmbed/attachment refs → remap)
         if let Some(ref overview_b64) = content.overview_yjs {
@@ -563,6 +566,15 @@ pub(crate) fn build_views(
                 );
             }
 
+            // Table columns — preserved as-is (built-in codes, label IDs)
+            if let Some(ref columns) = view_def.table_columns {
+                view.insert(
+                    txn,
+                    Arc::<str>::from("table_columns"),
+                    Any::String(Arc::from(columns.as_str())),
+                );
+            }
+
             // The client's SavedView projection REQUIRES created_by +
             // created_at — without them the view fails to decode and is
             // silently dropped from the UI. Stamp the instantiating user,
@@ -611,9 +623,40 @@ fn clean_filters(filter_str: &str) -> Option<String> {
 
 // ─── Items ───────────────────────────────────────────────────────────────────
 
+/// Item and milestone ids the template carries. A reference to anything else
+/// (an archived item or deprecated milestone left out at save time) is
+/// dropped on instantiation instead of dangling in the new space.
+struct TemplateRefs<'a> {
+    items: HashSet<&'a str>,
+    milestones: HashSet<&'a str>,
+}
+
+impl<'a> TemplateRefs<'a> {
+    fn of(content: &'a TemplateContent) -> Self {
+        Self {
+            items: content.items.iter().map(|i| i.id.as_str()).collect(),
+            milestones: content
+                .milestones
+                .definitions
+                .keys()
+                .map(String::as_str)
+                .collect(),
+        }
+    }
+
+    fn item<'b>(&self, id: &'b Option<String>) -> Option<&'b String> {
+        id.as_ref().filter(|i| self.items.contains(i.as_str()))
+    }
+
+    fn milestone<'b>(&self, id: &'b Option<String>) -> Option<&'b String> {
+        id.as_ref().filter(|m| self.milestones.contains(m.as_str()))
+    }
+}
+
 fn build_items(
     txn: &mut yrs::TransactionMut,
     content: &TemplateContent,
+    refs: &TemplateRefs,
     start_date: NaiveDate,
     created_by: &str,
     blob_uuid_map: &HashMap<String, String>,
@@ -691,7 +734,7 @@ fn build_items(
         }
 
         // Milestone
-        if let Some(ref ms_id) = template_item.milestone_id {
+        if let Some(ms_id) = refs.milestone(&template_item.milestone_id) {
             item.insert(
                 txn,
                 Arc::<str>::from("milestone_id"),
@@ -709,7 +752,7 @@ fn build_items(
         }
 
         // Parent
-        if let Some(ref parent_id) = template_item.parent_id {
+        if let Some(parent_id) = refs.item(&template_item.parent_id) {
             item.insert(
                 txn,
                 Arc::<str>::from("parent_id"),
@@ -718,9 +761,14 @@ fn build_items(
         }
 
         // Blocked by
-        if !template_item.blocked_by.is_empty() {
+        let blocker_ids: Vec<&String> = template_item
+            .blocked_by
+            .iter()
+            .filter(|b| refs.items.contains(b.as_str()))
+            .collect();
+        if !blocker_ids.is_empty() {
             let blocked_by: yrs::ArrayRef = item.insert(txn, "blocked_by", ArrayPrelim::default());
-            for blocker_id in &template_item.blocked_by {
+            for blocker_id in blocker_ids {
                 blocked_by.push_back(txn, Any::String(Arc::from(blocker_id.as_str())));
             }
         }
@@ -820,6 +868,7 @@ fn build_items(
 fn build_documents(
     txn: &mut yrs::TransactionMut,
     content: &TemplateContent,
+    refs: &TemplateRefs,
     created_by: &str,
     doc_id_map: &HashMap<String, String>,
 ) {
@@ -892,7 +941,7 @@ fn build_documents(
         // preserved verbatim through instantiation (see module doc-comment).
         // WDO-124 B-follow-up: doc → parent_*_id was the gap that prompted
         // this fix; the slot was previously hard-coded to Null on every doc.
-        match &template_doc.parent_item_id {
+        match refs.item(&template_doc.parent_item_id) {
             Some(item_id) => doc.insert(
                 txn,
                 Arc::<str>::from("parent_item_id"),
@@ -900,7 +949,7 @@ fn build_documents(
             ),
             None => doc.insert(txn, Arc::<str>::from("parent_item_id"), Any::Null),
         };
-        match &template_doc.parent_milestone_id {
+        match refs.milestone(&template_doc.parent_milestone_id) {
             Some(ms_id) => doc.insert(
                 txn,
                 Arc::<str>::from("parent_milestone_id"),
@@ -1215,6 +1264,7 @@ mod tests {
                 show_archived: false,
                 filters: Some("label-1.val-1,ms:ms-1,d:week".into()),
                 zoom_level: Some("w".into()),
+                table_columns: Some("d,a".into()),
             },
         );
 
@@ -1827,6 +1877,13 @@ mod tests {
             _ => panic!("zoom_level missing"),
         }
 
+        match view.get(&txn, "table_columns") {
+            Some(yrs::Out::Any(yrs::Any::String(s))) => {
+                assert_eq!(s.to_string(), "d,a");
+            }
+            _ => panic!("table_columns missing"),
+        }
+
         // created_by/created_at are REQUIRED by the client's SavedView
         // projection — a view without them is silently dropped from the UI.
         match view.get(&txn, "created_by") {
@@ -2028,8 +2085,9 @@ mod tests {
 
     #[test]
     fn b_follow_up_parent_refs_survive_instantiation() {
-        let item_uuid = "40000000-0000-0000-0000-000000000001".to_string();
-        let ms_uuid = "30000000-0000-0000-0000-000000000001".to_string();
+        // Both targets are carried by make_test_content.
+        let item_uuid = "item-1".to_string();
+        let ms_uuid = "ms-1".to_string();
 
         let template_doc = TemplateDocument {
             id: "cccccccc-cccc-cccc-cccc-cccccccccccc".into(),
@@ -2042,7 +2100,10 @@ mod tests {
             parent_item_id: Some(item_uuid.clone()),
             parent_milestone_id: Some(ms_uuid.clone()),
         };
-        let content = make_minimal_template_with_doc(template_doc);
+        let content = TemplateContent {
+            documents: vec![template_doc],
+            ..make_test_content()
+        };
         let result = instantiate_template(
             &content,
             NaiveDate::parse_from_str("2026-05-01", "%Y-%m-%d").unwrap(),
@@ -2062,6 +2123,47 @@ mod tests {
         match doc_map.get(&txn, "parent_milestone_id") {
             Some(yrs::Out::Any(yrs::Any::String(s))) => assert_eq!(s.as_ref(), ms_uuid),
             other => panic!("parent_milestone_id expected {ms_uuid:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_references_to_absent_items_and_milestones_dropped() {
+        let mut content = make_test_content();
+        content.items[0].milestone_id = Some("gone-ms".into());
+        content.items[1].parent_id = Some("gone".into());
+        content.items[1].blocked_by = vec!["item-1".into(), "gone".into()];
+        content.documents[0].parent_item_id = Some("gone".into());
+        content.documents[0].parent_milestone_id = Some("gone-ms".into());
+
+        let result = instantiate_template(
+            &content,
+            NaiveDate::parse_from_str("2026-05-01", "%Y-%m-%d").unwrap(),
+            None,
+            "creator-uuid",
+            None,
+        );
+        let txn = result.space_doc.transact();
+        let items = txn.get_map("items").expect("items map");
+        let item = |id: &str| match items.get(&txn, id) {
+            Some(yrs::Out::YMap(m)) => m,
+            _ => panic!("{id} missing"),
+        };
+
+        assert!(item("item-1").get(&txn, "milestone_id").is_none());
+        let item2 = item("item-2");
+        assert!(item2.get(&txn, "parent_id").is_none());
+        let blockers: Vec<String> = match item2.get(&txn, "blocked_by") {
+            Some(yrs::Out::YArray(arr)) => arr.iter(&txn).map(|v| v.to_string(&txn)).collect(),
+            other => panic!("blocked_by missing: {other:?}"),
+        };
+        assert_eq!(blockers, vec!["item-1"]);
+
+        let doc_map = first_doc_map(&txn);
+        for key in ["parent_item_id", "parent_milestone_id"] {
+            assert!(
+                matches!(doc_map.get(&txn, key), Some(yrs::Out::Any(yrs::Any::Null))),
+                "{key} should be null"
+            );
         }
     }
 

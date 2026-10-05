@@ -121,5 +121,6 @@ pub(crate) fn board_view(
         show_archived: false,
         filters: None,
         zoom_level: None,
+        table_columns: None,
     }
 }

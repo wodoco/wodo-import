@@ -347,6 +347,7 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
                 show_archived: false,
                 filters: None,
                 zoom_level: view.zoom.clone(),
+                table_columns: None,
             },
         );
     }
