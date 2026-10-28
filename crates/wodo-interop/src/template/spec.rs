@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 use yrs::{Doc, ReadTxn, StateVector, Transact, WriteTxn};
 
-use crate::markdown::write_markdown_to_fragment;
+use crate::rich_text_markdown::{parse_markdown, write_nodes};
 use crate::template::types::{
     TemplateComment, TemplateContent, TemplateCycleConfig, TemplateDocument, TemplateItem,
     TemplateLabelDef, TemplateLabelValue, TemplateLabels, TemplateMilestoneDef, TemplateMilestones,
@@ -440,14 +440,16 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
         let comments = item
             .comments
             .iter()
-            .map(|c| TemplateComment {
-                id: Uuid::new_v4().to_string(),
-                author_name: c.author.clone(),
-                content_yjs: markdown_to_content_base64(&c.body),
-                created_at_offset_seconds: c.at_seconds,
-                parent_id: None,
+            .map(|c| {
+                Ok(TemplateComment {
+                    id: Uuid::new_v4().to_string(),
+                    author_name: c.author.clone(),
+                    content_yjs: markdown_to_content_base64(Some(&c.body), &what)?,
+                    created_at_offset_seconds: c.at_seconds,
+                    parent_id: None,
+                })
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
 
         items.push(TemplateItem {
             id: item_ids[item.key.as_str()].clone(),
@@ -459,16 +461,13 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
             cycle_id: None,
             parent_id,
             blocked_by,
-            description_yjs: item
-                .description
-                .as_deref()
-                .and_then(markdown_to_content_base64),
+            description_yjs: markdown_to_content_base64(item.description.as_deref(), &what)?,
             attachment_ids: Vec::new(),
             comments,
-            completion_note_yjs: item
-                .completion_note
-                .as_deref()
-                .and_then(markdown_to_content_base64),
+            completion_note_yjs: markdown_to_content_base64(
+                item.completion_note.as_deref(),
+                &what,
+            )?,
         });
     }
 
@@ -520,7 +519,7 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
             id: Uuid::new_v4().to_string(),
             title: doc.title.clone(),
             labels: resolve_item_labels(&doc.labels, &what)?,
-            content_yjs: doc.body.as_deref().and_then(markdown_to_content_base64),
+            content_yjs: markdown_to_content_base64(doc.body.as_deref(), &what)?,
             owners_default: match doc.owners.as_deref() {
                 Some("creator") => TemplateOwnersDefault {
                     users: vec!["creator".to_string()],
@@ -569,35 +568,39 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
         },
         items,
         documents,
-        overview_yjs: spec
-            .template
-            .overview
-            .as_deref()
-            .and_then(markdown_to_content_base64),
+        overview_yjs: markdown_to_content_base64(spec.template.overview.as_deref(), "overview")?,
     })
 }
 
 /// Markdown → standalone Yjs doc with root `XmlFragment` "content", encoded
 /// as a base64 state update — the blob convention shared by every `*_yjs`
-/// field (see `instantiator::decode_base64_to_xml_fragment`).
-fn markdown_to_content_base64(markdown: &str) -> Option<String> {
+/// field (see `instantiator::decode_base64_to_xml_fragment`). The markdown
+/// is read as an MCP write reads it, plus the editor's tags; a tag that
+/// can't be written is an error naming `what`.
+fn markdown_to_content_base64(
+    markdown: Option<&str>,
+    what: &str,
+) -> Result<Option<String>, String> {
     use base64::Engine as _;
 
-    let trimmed = markdown.trim();
+    let trimmed = markdown.unwrap_or_default().trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let nodes = parse_markdown(trimmed, None).map_err(|e| format!("{what}: {e}"))?;
     let doc = Doc::new();
     {
         let mut txn = doc.transact_mut();
         let frag = txn.get_or_insert_xml_fragment("content");
-        write_markdown_to_fragment(&mut txn, &frag, trimmed, None);
+        write_nodes(&mut txn, &frag, &nodes);
     }
     let bytes = {
         let txn = doc.transact();
         txn.encode_state_as_update_v1(&StateVector::default())
     };
-    Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+    Ok(Some(
+        base64::engine::general_purpose::STANDARD.encode(&bytes),
+    ))
 }
 
 #[cfg(test)]
@@ -847,7 +850,9 @@ labels:
     fn markdown_blob_roundtrips_through_fragment_decode() {
         use yrs::GetString;
 
-        let b64 = markdown_to_content_base64("# Title\n\nBody with **bold**.").unwrap();
+        let b64 = markdown_to_content_base64(Some("# Title\n\nBody with **bold**."), "test")
+            .unwrap()
+            .unwrap();
         let doc = Doc::new();
         let mut txn = doc.transact_mut();
         let frag = txn.get_or_insert_xml_fragment("target");

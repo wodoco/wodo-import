@@ -8,7 +8,9 @@
 //!
 //! - [`import`] — `build_space_from_export` + the Jira/Linear converters & fetchers
 //! - [`export`] — the `SpaceExport` types and ZIP packaging
-//! - [`markdown`] — Markdown → Yjs `XmlFragment` encoding
+//! - [`rich_text_markdown`] — rich text ↔ markdown plus the editor's tags
+//!   (MCP reads and writes, templates)
+//! - [`markdown`] — Markdown → Yjs `XmlFragment` encoding (importers)
 //! - [`template`] — template type definitions + instantiation helpers
 //! - [`filter_token`] — saved-view filter UUID codec
 
@@ -16,5 +18,6 @@ pub mod export;
 pub mod filter_token;
 pub mod import;
 pub mod markdown;
+pub mod rich_text_markdown;
 pub mod template;
 pub mod yrs_xml_copy;

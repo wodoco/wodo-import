@@ -2,9 +2,9 @@
 //!
 //! Converts Markdown source text into a TipTap-compatible `XmlFragment`, using
 //! `XmlText.format()` for inline marks (bold, italic, strike, code) the way
-//! y-prosemirror stores them. This is the production path used when writing item
-//! descriptions, comments, and document content from Markdown (e.g. via the MCP
-//! tools and import pipeline).
+//! y-prosemirror stores them. Importers write descriptions and document
+//! content through it; MCP writes and templates go through
+//! [`crate::rich_text_markdown`], which reads the editor's tags.
 //!
 //! The entry point is [`write_markdown_to_fragment`]. [`write_description`] is a
 //! thin wrapper that clears and repopulates an item's `description` fragment in

@@ -600,7 +600,8 @@ pub(crate) fn build_views(
 /// - Cycle filters (`cy:...`) — dropped (cycles are auto-generated fresh)
 /// - User filters (`u:...`) — dropped (different users in new space)
 /// - Team filters (`t:...`) — dropped (different teams in new space)
-/// - All other filters preserved as-is (label, milestone, date, parent)
+/// - All other filters preserved as-is (label, milestone, date, parent, and
+///   `mine`, which is viewer-relative and so applies in any space)
 fn clean_filters(filter_str: &str) -> Option<String> {
     if filter_str.is_empty() {
         return None;
@@ -1668,8 +1669,8 @@ mod tests {
 
         // All kept
         assert_eq!(
-            clean_filters("label-1.val-1,ms:ms-1,d:overdue,p:has"),
-            Some("label-1.val-1,ms:ms-1,d:overdue,p:has".into())
+            clean_filters("label-1.val-1,ms:ms-1,d:overdue,p:has,mine"),
+            Some("label-1.val-1,ms:ms-1,d:overdue,p:has,mine".into())
         );
 
         // Empty
@@ -1843,6 +1844,48 @@ mod tests {
         assert!(xml_str.contains("Welcome"));
         assert!(xml_str.contains("Hello world"));
         assert!(xml_str.contains("heading"));
+    }
+
+    #[test]
+    fn test_instantiate_keeps_widget_settings() {
+        // Widgets refer to labels and milestones by id, which a template keeps
+        let breakdown = r#"{"v":1,"kind":"breakdown","size":"l","title":null,"params":"","label_id":"label-1"}"#;
+        let progress = r#"{"v":1,"kind":"progress","size":"m","title":null,"params":"","target":"milestone:ms-1"}"#;
+        let mut content = make_test_content();
+        content.documents[0].content_yjs = Some(make_doc_blob(|txn, frag| {
+            let p: yrs::XmlElementRef = frag.push_back(txn, XmlElementPrelim::empty("paragraph"));
+            for config in [breakdown, progress] {
+                let widget: yrs::XmlElementRef =
+                    p.push_back(txn, XmlElementPrelim::empty("wodoWidget"));
+                widget.insert_attribute(txn, "config", config);
+            }
+        }));
+        let start_date = NaiveDate::parse_from_str("2026-03-01", "%Y-%m-%d").unwrap();
+        let result = instantiate_template(&content, start_date, None, "user-123", None);
+
+        let (_, doc_yjs) = &result.document_docs[0];
+        let txn = doc_yjs.transact();
+        let frag = txn.get_xml_fragment("content").expect("content fragment");
+        let Some(yrs::XmlOut::Element(p)) = frag.get(&txn, 0) else {
+            panic!("paragraph missing")
+        };
+        let configs: Vec<String> = p
+            .children(&txn)
+            .filter_map(|child| match child {
+                yrs::XmlOut::Element(widget) => widget.get_attribute(&txn, "config"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(configs, vec![breakdown, progress]);
+
+        let space = result.space_doc.transact();
+        let config = space.get_map("config").expect("config map");
+        let has = |name: &str, id: &str| match config.get(&space, name) {
+            Some(yrs::Out::YMap(map)) => map.contains_key(&space, id),
+            _ => false,
+        };
+        assert!(has("labels", "label-1"));
+        assert!(has("milestones", "ms-1"));
     }
 
     #[test]

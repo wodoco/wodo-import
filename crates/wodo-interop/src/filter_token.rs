@@ -108,7 +108,7 @@ mod tests {
     use super::*;
 
     /// Fixed vector pinned against the client implementation
-    /// (client/test/view_url_test.gleam carries the mirror assertion):
+    /// (client/test/view_url_codec_test.gleam carries the mirror assertion):
     /// base64url-no-pad of the raw 16 bytes.
     #[test]
     fn test_codec_fixed_vector() {
@@ -134,7 +134,10 @@ mod tests {
 
         let u_tok = encode_filter_uuid(old_user).unwrap();
         let t_tok = encode_filter_uuid("ffffffff-0000-0000-0000-000000000006").unwrap();
-        let filters = format!("lbl.val,u:{},t:{},cy:abc,d:overdue,zz:future", u_tok, t_tok);
+        let filters = format!(
+            "lbl.val,u:{},t:{},mine,cy:abc,d:overdue,zz:future",
+            u_tok, t_tok
+        );
 
         let mut dropped = 0usize;
         let out = remap_filters_for_import(&filters, &user_map, &team_map, &mut dropped).unwrap();
@@ -142,7 +145,7 @@ mod tests {
         let expected_u = format!("u:{}", encode_filter_uuid(new_user).unwrap());
         assert_eq!(
             out,
-            format!("lbl.val,{},cy:abc,d:overdue,zz:future", expected_u)
+            format!("lbl.val,{},mine,cy:abc,d:overdue,zz:future", expected_u)
         );
         assert_eq!(dropped, 1); // the unmappable team token
     }
