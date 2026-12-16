@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 use yrs::{Doc, ReadTxn, StateVector, Transact, WriteTxn};
 
+use crate::fields::{self, Condition, FieldDef, FieldKind};
 use crate::rich_text_markdown::{parse_markdown, write_nodes};
 use crate::template::types::{
     TemplateComment, TemplateContent, TemplateCycleConfig, TemplateDocument, TemplateItem,
@@ -36,6 +37,8 @@ pub struct TemplateSpec {
     pub template: TemplateMetaSpec,
     #[serde(default)]
     pub labels: Vec<LabelSpec>,
+    #[serde(default)]
+    pub fields: Vec<FieldSpec>,
     #[serde(default)]
     pub cycles: Option<CycleConfigSpec>,
     #[serde(default)]
@@ -151,6 +154,31 @@ pub struct ViewSpec {
     pub zoom: Option<String>,
 }
 
+/// A custom field: `type` text, number (with `decimals`) or date.
+/// `applies_when` names a label and the values it applies for; without it
+/// the field applies to every item.
+#[derive(Debug, Deserialize)]
+pub struct FieldSpec {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Number fields only, 0..10
+    #[serde(default)]
+    pub decimals: Option<u8>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub applies_when: Option<AppliesWhenSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AppliesWhenSpec {
+    /// Label name
+    pub label: String,
+    /// Value names
+    pub values: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ItemSpec {
     pub key: String,
@@ -158,6 +186,11 @@ pub struct ItemSpec {
     /// Label name → value name.
     #[serde(default)]
     pub labels: HashMap<String, String>,
+    /// Field name → value: text as a (quoted) string, a number as a number,
+    /// a date as a day offset like `due`. A field must apply to the item's
+    /// labels.
+    #[serde(default)]
+    pub fields: HashMap<String, serde_json::Value>,
     /// Milestone key.
     #[serde(default)]
     pub milestone: Option<String>,
@@ -295,6 +328,17 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
         );
         label_lookup.insert(label.name.as_str(), (label_id, value_lookup));
     }
+
+    // Custom fields: fresh ids; conditions name a label and its values
+    let fields = resolve_field_specs(
+        &spec.fields,
+        |label| label_lookup.get(label).map(|(id, _)| id.clone()),
+        |label, value| {
+            label_lookup
+                .get(label)
+                .and_then(|(_, values)| values.get(value).cloned())
+        },
+    )?;
 
     // Milestones: key → id
     let mut milestones_order = Vec::new();
@@ -451,10 +495,12 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
             })
             .collect::<Result<_, String>>()?;
 
+        let labels = resolve_item_labels(&item.labels, &what)?;
         items.push(TemplateItem {
+            fields: resolve_item_fields(&item.fields, &fields, &labels, &what)?,
             id: item_ids[item.key.as_str()].clone(),
             title: item.title.clone(),
-            labels: resolve_item_labels(&item.labels, &what)?,
+            labels,
             due_date_offset_days: item.due,
             start_date_offset_days: item.start,
             milestone_id,
@@ -535,6 +581,7 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
     }
 
     Ok(TemplateContent {
+        fields,
         schema_version: TEMPLATE_SCHEMA_VERSION,
         source_space_id: None,
         attachments: Vec::new(),
@@ -576,8 +623,9 @@ pub fn spec_to_template_content(spec: &TemplateSpec) -> Result<TemplateContent, 
 /// as a base64 state update — the blob convention shared by every `*_yjs`
 /// field (see `instantiator::decode_base64_to_xml_fragment`). The markdown
 /// is read as an MCP write reads it, plus the editor's tags; a tag that
-/// can't be written is an error naming `what`.
-fn markdown_to_content_base64(
+/// can't be written is an error naming `what`. Shared with the demo-data
+/// seeder.
+pub fn markdown_to_content_base64(
     markdown: Option<&str>,
     what: &str,
 ) -> Result<Option<String>, String> {
@@ -603,12 +651,170 @@ fn markdown_to_content_base64(
     ))
 }
 
+/// Field specs as definitions with fresh ids. `label_id` resolves a label
+/// name, `value_id` a label's value name, for `applies_when` conditions.
+/// Shared with the demo-data seeder.
+pub fn resolve_field_specs(
+    specs: &[FieldSpec],
+    label_id: impl Fn(&str) -> Option<String>,
+    value_id: impl Fn(&str, &str) -> Option<String>,
+) -> Result<Vec<FieldDef>, String> {
+    let mut fields: Vec<FieldDef> = Vec::new();
+    for spec_field in specs {
+        let name = spec_field.name.trim();
+        if name.is_empty() {
+            return Err("a field has no name".into());
+        }
+        if fields
+            .iter()
+            .any(|f| f.name.to_lowercase() == name.to_lowercase())
+        {
+            return Err(format!("duplicate field name '{name}'"));
+        }
+        if !fields::is_valid_name(name) {
+            return Err(format!(
+                "field name '{name}' is too long or has control characters"
+            ));
+        }
+        let kind = match (spec_field.kind.as_str(), spec_field.decimals) {
+            ("number", Some(decimals)) if decimals > fields::MAX_DECIMALS => {
+                return Err(format!(
+                    "field '{name}' has {decimals} decimals; at most {}",
+                    fields::MAX_DECIMALS
+                ))
+            }
+            ("number", decimals) => FieldKind::Number {
+                decimals: decimals.unwrap_or(0),
+            },
+            (_, Some(_)) => return Err(format!("field '{name}' has decimals but isn't a number")),
+            ("text", None) => FieldKind::Text,
+            ("date", None) => FieldKind::Date,
+            (other, None) => return Err(format!("field '{name}' has unknown type '{other}'")),
+        };
+        let applies_when = match &spec_field.applies_when {
+            None => None,
+            Some(condition) => {
+                let label_id = label_id(&condition.label).ok_or_else(|| {
+                    format!(
+                        "field '{name}' applies when unknown label '{}'",
+                        condition.label
+                    )
+                })?;
+                let value_ids = condition
+                    .values
+                    .iter()
+                    .map(|v| {
+                        value_id(&condition.label, v).ok_or_else(|| {
+                            format!(
+                                "field '{name}' applies when unknown value '{v}' of label '{}'",
+                                condition.label
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if value_ids.is_empty() {
+                    return Err(format!(
+                        "field '{name}' applies when no value of '{}'",
+                        condition.label
+                    ));
+                }
+                Some(Condition {
+                    label_id,
+                    value_ids,
+                })
+            }
+        };
+        fields.push(FieldDef {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            description: spec_field.description.clone(),
+            kind,
+            applies_when,
+            deprecated: false,
+            deprecated_at: None,
+            deprecated_by: None,
+        });
+    }
+
+    if fields.len() > fields::MAX_ACTIVE_FIELDS {
+        return Err(format!(
+            "{} fields; a space has at most {}",
+            fields.len(),
+            fields::MAX_ACTIVE_FIELDS
+        ));
+    }
+    Ok(fields)
+}
+
+/// An item's field values by field name into field id → template value:
+/// text as written, a number parsed as the app parses typed input, a date
+/// as a day offset. A field must apply to the item's labels (ids); two names
+/// for one field are an error.
+pub fn resolve_item_fields(
+    values: &HashMap<String, serde_json::Value>,
+    fields: &[FieldDef],
+    labels: &HashMap<String, String>,
+    what: &str,
+) -> Result<HashMap<String, serde_json::Value>, String> {
+    let mut resolved = HashMap::new();
+    for (name, value) in values {
+        let field = fields
+            .iter()
+            .find(|f| f.name.to_lowercase() == name.to_lowercase())
+            .ok_or_else(|| format!("{what} references unknown field '{name}'"))?;
+        let template_value = match (field.kind, value) {
+            // YAML reads 1.10 as a number: text must be quoted to stay text
+            (FieldKind::Text, serde_json::Value::String(s)) => fields::parse(field.kind, s)
+                .map_err(|e| format!("{what} field '{name}': {}", e.code()))?
+                .map(|v| v.to_json()),
+            (FieldKind::Number { .. }, serde_json::Value::String(s)) => {
+                fields::parse(field.kind, s)
+                    .map_err(|e| format!("{what} field '{name}': {}", e.code()))?
+                    .map(|v| v.to_json())
+            }
+            (FieldKind::Number { .. }, serde_json::Value::Number(n)) => {
+                let text = n
+                    .as_f64()
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| n.to_string());
+                fields::parse(field.kind, &text)
+                    .map_err(|e| format!("{what} field '{name}': {}", e.code()))?
+                    .map(|v| v.to_json())
+            }
+            (FieldKind::Date, serde_json::Value::Number(n)) if n.is_i64() => Some(value.clone()),
+            (FieldKind::Text, _) => {
+                return Err(format!("{what} field '{name}': quote text values"))
+            }
+            (FieldKind::Date, _) => {
+                return Err(format!(
+                    "{what} field '{name}': give a date as a day offset, like due"
+                ))
+            }
+            (FieldKind::Number { .. }, _) => {
+                return Err(format!("{what} field '{name}': not a number"))
+            }
+        };
+        let Some(template_value) = template_value else {
+            continue;
+        };
+        if !field.applies(labels) {
+            return Err(format!(
+                "{what} sets field '{name}', which doesn't apply to its labels"
+            ));
+        }
+        if resolved.insert(field.id.clone(), template_value).is_some() {
+            return Err(format!("{what} names field '{}' twice", field.name));
+        }
+    }
+    Ok(resolved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn minimal_spec(yaml: &str) -> TemplateSpec {
-        serde_yaml::from_str(yaml).expect("spec parses")
+        serde_saphyr::from_str(yaml).expect("spec parses")
     }
 
     const SIMPLE: &str = r#"
@@ -644,6 +850,92 @@ documents:
     owners: creator
     review_cadence_days: 365
 "#;
+
+    const WITH_FIELDS: &str = r#"
+template:
+  name: Bugs
+  description: Bugs with serial numbers.
+labels:
+  - name: Type
+    values:
+      - { name: Bug, color: red }
+      - { name: Feature, color: green }
+fields:
+  - name: Serial number
+    type: text
+    applies_when: { label: Type, values: [Bug] }
+  - name: Hours
+    type: number
+    decimals: 2
+    description: Time spent
+  - name: Found on
+    type: date
+items:
+  - key: crash
+    title: Crash on save
+    labels: { Type: Bug }
+    fields: { Serial number: "SN-1", Hours: 2.5, Found on: -3 }
+  - key: idea
+    title: An idea
+    labels: { Type: Feature }
+    fields: { hours: "1,25" }
+"#;
+
+    #[test]
+    fn converts_fields_and_item_values() {
+        let content = spec_to_template_content(&minimal_spec(WITH_FIELDS)).unwrap();
+        assert_eq!(content.fields.len(), 3);
+        let (serial, hours, found) = (&content.fields[0], &content.fields[1], &content.fields[2]);
+        assert_eq!(found.kind, FieldKind::Date);
+        assert_eq!(serial.name, "Serial number");
+        assert_eq!(serial.kind, FieldKind::Text);
+        let type_id = &content.labels.order[0];
+        let condition = serial.applies_when.as_ref().unwrap();
+        assert_eq!(&condition.label_id, type_id);
+        let bug_id = &content.labels.definitions[type_id].values_order[0];
+        assert_eq!(condition.value_ids, vec![bug_id.clone()]);
+        assert_eq!(hours.kind, FieldKind::Number { decimals: 2 });
+        assert_eq!(hours.description.as_deref(), Some("Time spent"));
+
+        // A date stays a day offset, rebased when the template is used
+        assert_eq!(
+            content.items[0].fields,
+            HashMap::from([
+                (serial.id.clone(), serde_json::json!("SN-1")),
+                (hours.id.clone(), serde_json::json!(2.5)),
+                (found.id.clone(), serde_json::json!(-3)),
+            ])
+        );
+        assert_eq!(
+            content.items[1].fields,
+            HashMap::from([(hours.id.clone(), serde_json::json!(1.25))])
+        );
+    }
+
+    #[test]
+    fn field_spec_errors_name_the_problem() {
+        let error = |from: &str, to: &str| {
+            spec_to_template_content(&minimal_spec(&WITH_FIELDS.replace(from, to))).unwrap_err()
+        };
+        assert!(error("values: [Bug]", "values: [Bugs]").contains("unknown value 'Bugs'"));
+        assert!(error("{ label: Type,", "{ label: Kind,").contains("unknown label 'Kind'"));
+        assert!(error("type: text", "type: url").contains("unknown type 'url'"));
+        assert!(error("- name: Hours", "- name: serial NUMBER").contains("duplicate field name"));
+        assert!(error("Found on: -3 }", "Size: 2 }").contains("unknown field 'Size'"));
+        assert!(error("Hours: 2.5,", "Hours: 2.555,").contains("too_many_decimals"));
+        assert!(error(r#""SN-1""#, "1.10").contains("quote text values"));
+        assert!(error("Found on: -3", r#"Found on: "2026-01-01""#).contains("day offset"));
+        assert!(error("Hours: 2.5,", "hours: 1, Hours: 2.5,").contains("twice"));
+        assert!(error("decimals: 2", "decimals: 12").contains("at most 10"));
+        assert!(error("type: date", "type: date\n    decimals: 1").contains("isn't a number"));
+        let many: String = (0..26)
+            .map(|i| format!("  - name: F{i}\n    type: text\n"))
+            .collect();
+        assert!(error("fields:\n", &format!("fields:\n{many}")).contains("at most 25"));
+        // A feature can't carry a bug's serial number
+        assert!(error(r#"{ hours: "1,25" }"#, "{ Serial number: SN-2 }")
+            .contains("doesn't apply to its labels"));
+    }
 
     #[test]
     fn converts_simple_spec() {

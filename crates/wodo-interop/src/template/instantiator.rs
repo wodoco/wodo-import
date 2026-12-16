@@ -59,6 +59,30 @@ pub struct InstantiationResult {
     pub comments_doc: Option<Doc>,
 }
 
+/// Template field values (field id → value, a date as a day offset) as an
+/// item stores them: a date offset becomes the date that many days from
+/// `start_date`. Values for fields not in `fields` are dropped.
+pub fn field_values_from_offsets(
+    values: &HashMap<String, serde_json::Value>,
+    fields: &[crate::fields::FieldDef],
+    start_date: NaiveDate,
+) -> HashMap<String, serde_json::Value> {
+    values
+        .iter()
+        .filter_map(|(field_id, value)| {
+            let field = fields.iter().find(|f| &f.id == field_id)?;
+            let value = match field.kind {
+                crate::fields::FieldKind::Date => {
+                    let date = start_date + chrono::Duration::days(value.as_i64()?);
+                    serde_json::json!(date.format("%Y-%m-%d").to_string())
+                }
+                _ => value.clone(),
+            };
+            Some((field_id.clone(), value))
+        })
+        .collect()
+}
+
 /// Instantiate a template into Yjs documents.
 ///
 /// # Arguments
@@ -116,6 +140,9 @@ pub fn instantiate_template(
 
         // Labels
         build_labels(&mut txn, &config, &content.labels);
+
+        // Custom fields
+        crate::fields::write_definitions(&mut txn, &config, &content.fields);
 
         // Milestones
         build_milestones(&mut txn, &config, content, start_date);
@@ -716,6 +743,11 @@ fn build_items(
             );
         }
 
+        // Custom field values, dates rebased like due dates
+        let field_values =
+            field_values_from_offsets(&template_item.fields, &content.fields, start_date);
+        crate::fields::write_item_values(txn, &item, &field_values);
+
         // Dates — rehydrate from offsets
         if let Some(offset) = template_item.due_date_offset_days {
             let date = start_date + chrono::Duration::days(offset);
@@ -1122,6 +1154,8 @@ pub fn remap_uuids_in_blob(bytes: &mut [u8], uuid_map: &HashMap<String, String>)
 }
 
 /// Decode base64 → remap document UUIDs → Yjs Doc. Returns the Doc.
+///
+/// The bytes come out of an uploaded archive, so they are checked first.
 pub(crate) fn decode_base64_to_doc(
     base64_str: &str,
     uuid_map: &HashMap<String, String>,
@@ -1132,13 +1166,11 @@ pub(crate) fn decode_base64_to_doc(
 
     remap_uuids_in_blob(&mut bytes, uuid_map);
 
+    yjs_guard::check_update(&bytes).map_err(|e| format!("Yjs update decode error: {}", e))?;
+    let update =
+        Update::decode_v1(&bytes).map_err(|e| format!("Yjs update decode error: {}", e))?;
     let doc = Doc::new();
-    {
-        let mut txn = doc.transact_mut();
-        let update =
-            Update::decode_v1(&bytes).map_err(|e| format!("Yjs update decode error: {}", e))?;
-        txn.apply_update(update);
-    }
+    doc.transact_mut().apply_update(update);
     Ok(doc)
 }
 
@@ -1153,19 +1185,7 @@ pub(crate) fn decode_base64_to_xml_fragment(
     dst_frag: &yrs::XmlFragmentRef,
     uuid_map: &HashMap<String, String>,
 ) -> Result<(), String> {
-    let mut bytes = base64::engine::general_purpose::STANDARD
-        .decode(base64_str)
-        .map_err(|e| format!("base64 decode error: {}", e))?;
-
-    remap_uuids_in_blob(&mut bytes, uuid_map);
-
-    let temp_doc = Doc::new();
-    {
-        let mut txn = temp_doc.transact_mut();
-        let update =
-            Update::decode_v1(&bytes).map_err(|e| format!("Yjs update decode error: {}", e))?;
-        txn.apply_update(update);
-    }
+    let temp_doc = decode_base64_to_doc(base64_str, uuid_map)?;
 
     let src_txn = temp_doc.transact();
     let src_frag = src_txn
@@ -1270,6 +1290,7 @@ mod tests {
         );
 
         TemplateContent {
+            fields: Default::default(),
             schema_version: 1,
             source_space_id: None,
             attachments: vec![],
@@ -1301,6 +1322,7 @@ mod tests {
             },
             items: vec![
                 TemplateItem {
+                    fields: Default::default(),
                     id: "item-1".into(),
                     title: "Setup project".into(),
                     labels: {
@@ -1325,6 +1347,7 @@ mod tests {
                     completion_note_yjs: None,
                 },
                 TemplateItem {
+                    fields: Default::default(),
                     id: "item-2".into(),
                     title: "Write docs".into(),
                     labels: HashMap::new(),
@@ -1361,6 +1384,19 @@ mod tests {
             }],
             overview_yjs: None,
         }
+    }
+
+    /// An archive whose update claims 4 billion blocks must fail the import, not
+    /// the process.
+    #[test]
+    fn an_update_with_a_false_count_is_refused() {
+        let update = [1, 0xff, 0xff, 0xff, 0xff, 0x0f, 1, 0];
+        let encoded = base64::engine::general_purpose::STANDARD.encode(update);
+
+        let error = decode_base64_to_doc(&encoded, &HashMap::new())
+            .err()
+            .expect("refused");
+        assert!(error.contains("count exceeds"), "{error}");
     }
 
     #[test]
@@ -1554,6 +1590,7 @@ mod tests {
     #[test]
     fn test_instantiate_empty_template() {
         let content = TemplateContent {
+            fields: Default::default(),
             schema_version: 1,
             source_space_id: None,
             attachments: vec![],
@@ -1955,6 +1992,7 @@ mod tests {
 
     fn make_minimal_template_with_doc(doc: TemplateDocument) -> TemplateContent {
         TemplateContent {
+            fields: Default::default(),
             schema_version: 1,
             source_space_id: None,
             attachments: vec![],

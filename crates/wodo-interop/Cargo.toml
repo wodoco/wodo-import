@@ -14,6 +14,7 @@ path = "src/lib.rs"
 [dependencies]
 # Core CRDT — markdown encoding, import builder, instantiator helpers
 yrs = "0.19"
+yjs-guard = { path = "../yjs-guard" }
 
 # Markdown plus tags ↔ rich text (rich_text_markdown)
 pulldown-cmark = "0.12"
@@ -30,10 +31,10 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 
 # Export archive (ZIP packaging)
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Asana rich text (`html_notes`) — guaranteed-valid XML per the Asana API docs
-quick-xml = "0.36"
+quick-xml = "0.41"
 
 # Async + HTTP (Jira/Linear fetchers)
 tokio = { workspace = true }
@@ -44,4 +45,4 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 # Template-spec tests author fixtures in the shipped YAML format
-serde_yaml = "0.9"
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }

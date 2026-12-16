@@ -652,6 +652,7 @@ pub fn jira_to_space_export(project: &JiraProject, issues: &[JiraIssue]) -> Jira
             .map(|u| det_id("user", &u.account_id));
 
         items.push(ExportItem {
+            fields: Default::default(),
             id: item_id,
             short_id: short_id_from_key(&issue.key),
             title: f.summary.clone(),
@@ -784,6 +785,7 @@ pub fn jira_to_space_export(project: &JiraProject, issues: &[JiraIssue]) -> Jira
     let views = build_views(&label_build.status_label_id, !cycles.is_empty());
 
     let export = SpaceExport {
+        fields: Default::default(),
         format: "wodo-space-export-v2".to_string(),
         exported_at: now,
         space,

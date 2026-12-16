@@ -679,6 +679,7 @@ pub fn asana_to_space_export(src: &AsanaProjectData) -> AsanaConversion {
         }
 
         items.push(ExportItem {
+            fields: Default::default(),
             id: item_id,
             short_id: Some(short_id),
             title: task.name.clone(),
@@ -789,6 +790,7 @@ pub fn asana_to_space_export(src: &AsanaProjectData) -> AsanaConversion {
     };
 
     let export = SpaceExport {
+        fields: Default::default(),
         format: "wodo-space-export-v2".to_string(),
         exported_at: now,
         space,

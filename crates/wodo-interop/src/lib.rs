@@ -13,8 +13,10 @@
 //! - [`markdown`] — Markdown → Yjs `XmlFragment` encoding (importers)
 //! - [`template`] — template type definitions + instantiation helpers
 //! - [`filter_token`] — saved-view filter UUID codec
+//! - [`fields`] — custom field definitions and values: types, validation, Yjs reading
 
 pub mod export;
+pub mod fields;
 pub mod filter_token;
 pub mod import;
 pub mod markdown;

@@ -577,6 +577,7 @@ pub fn convert(src: &LinearWorkspace) -> LinearConversion {
             .unwrap_or_default();
 
         items.push(ExportItem {
+            fields: Default::default(),
             id: item_id,
             short_id: Some(issue.number),
             title: issue.title.clone(),
@@ -732,6 +733,7 @@ pub fn convert(src: &LinearWorkspace) -> LinearConversion {
     let views = build_views(&label_build.status_label_id, !cycles.is_empty());
 
     let export = SpaceExport {
+        fields: Default::default(),
         format: "wodo-space-export-v2".to_string(),
         exported_at: now,
         space,

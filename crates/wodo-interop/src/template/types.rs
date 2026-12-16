@@ -34,6 +34,10 @@ pub struct TemplateContent {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<TemplateAttachment>,
     pub labels: TemplateLabels,
+    /// Custom fields in display order; deprecated ones are left out of
+    /// templates (history, not shape) and kept in exports
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<crate::fields::FieldDef>,
     pub milestones: TemplateMilestones,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cycle_config: Option<TemplateCycleConfig>,
@@ -199,6 +203,11 @@ pub struct TemplateItem {
     pub title: String,
     #[serde(default)]
     pub labels: HashMap<String, String>,
+    /// Custom field values: field id -> string (text), number (number) or,
+    /// for a date field, a day offset from the start date like
+    /// `due_date_offset_days`
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub fields: HashMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_date_offset_days: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,6 +355,7 @@ mod tests {
     #[test]
     fn test_template_content_roundtrip() {
         let content = TemplateContent {
+            fields: Default::default(),
             schema_version: 1,
             source_space_id: None,
             attachments: vec![],
@@ -411,6 +421,7 @@ mod tests {
     #[test]
     fn test_minimal_template_content() {
         let content = TemplateContent {
+            fields: Default::default(),
             schema_version: 1,
             source_space_id: None,
             attachments: vec![],
@@ -445,6 +456,7 @@ mod tests {
     #[test]
     fn test_item_with_relationships() {
         let item = TemplateItem {
+            fields: Default::default(),
             id: "item-1".into(),
             title: "Example task".into(),
             labels: {

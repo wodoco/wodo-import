@@ -7,8 +7,9 @@
 //! markdown does. The editor's custom nodes are written as the reader's
 //! tags (`INLINE_TAGS`, `BLOCK_TAGS`), at their position, with their
 //! attributes: quoted values are strings, unquoted ones booleans or
-//! numbers. Any other tag or HTML stays literal text, as does the old
-//! `[[WDO-42]]` reference.
+//! numbers. In a table cell, which is one line, `<br>` is a hard break and
+//! `<br><br>` starts a new paragraph. Any other tag or HTML stays literal
+//! text, as does the old `[[WDO-42]]` reference.
 //!
 //! The editor's tags are swapped for placeholder characters before markdown
 //! parsing (`hide_tags`), so markdown never reads them as HTML: a line
@@ -443,14 +444,37 @@ impl<'r> Builder<'r> {
     }
 
     /// A node that is a block: it splits the paragraph it stands in, and the
-    /// text after it continues in a paragraph of the same kind. The spaces
-    /// at the split are dropped, and so is a side left empty.
+    /// text after it continues in a paragraph of the same kind
     fn block_node(&mut self, node: Node) {
-        let top = self.top();
-        if !is_textblock(&top.tag) {
+        if !is_textblock(&self.top().tag) {
             self.attach(node);
             return;
         }
+        let rest = self.split_textblock();
+        self.attach(node);
+        self.stack.push(rest);
+    }
+
+    /// `<br>` in a table cell, which is one line: a hard break, and two in a
+    /// row a new paragraph
+    fn cell_break(&mut self) {
+        let top = self.top();
+        let after_a_break = is_textblock(&top.tag)
+            && matches!(top.children.last(), Some(Node::Element { tag, .. }) if tag == "hardBreak");
+        if !after_a_break {
+            self.inline_node(element("hardBreak", Vec::new()));
+            return;
+        }
+        top.children.pop();
+        let rest = self.split_textblock();
+        self.stack.push(rest);
+    }
+
+    /// Closes the open paragraph or heading, and returns the frame the text
+    /// after the split continues in, of the same kind. The spaces at the
+    /// split are dropped, and so is a side left empty.
+    fn split_textblock(&mut self) -> Frame {
+        let top = self.top();
         let mut rest = Frame::new(&top.tag.clone(), top.attrs.clone());
         rest.implicit = top.implicit;
         rest.split = true;
@@ -468,8 +492,14 @@ impl<'r> Builder<'r> {
         } else {
             self.pop();
         }
-        self.attach(node);
-        self.stack.push(rest);
+        rest
+    }
+
+    /// Whether a table cell is open; GFM tables don't nest
+    fn in_cell(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|f| f.tag == "tableCell" || f.tag == "tableHeader")
     }
 
     fn event(&mut self, event: Event<'_>) {
@@ -493,10 +523,15 @@ impl<'r> Builder<'r> {
                     None => self.text(&self.restore(&code), true),
                 }
             }
-            Event::Html(html) | Event::InlineHtml(html) => match &mut self.image {
-                Some(image) => image.alt.push_str(&html),
-                None => self.literal(&html),
-            },
+            Event::Html(html) | Event::InlineHtml(html) => {
+                if let Some(image) = &mut self.image {
+                    image.alt.push_str(&html);
+                } else if is_line_break(&html) && self.in_cell() {
+                    self.cell_break();
+                } else {
+                    self.literal(&html);
+                }
+            }
             Event::SoftBreak | Event::HardBreak if self.image.is_some() => {
                 if let Some(image) = &mut self.image {
                     image.alt.push(' ');
@@ -722,6 +757,18 @@ impl<'r> Builder<'r> {
             }
         }
     }
+}
+
+/// `<br>`, `<br/>` or `<br />`, in any case
+fn is_line_break(html: &str) -> bool {
+    html.trim()
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .is_some_and(|name| {
+            name.trim_end_matches('/')
+                .trim_end()
+                .eq_ignore_ascii_case("br")
+        })
 }
 
 fn element(tag: &str, attrs: Vec<(String, Any)>) -> Node {
@@ -1051,6 +1098,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_br_in_a_cell_is_a_hard_break_and_two_a_new_paragraph() {
+        assert_eq!(
+            xml("| A |\n| --- |\n| one<br>two <br/><br /> three<BR>four |"),
+            "<table><tableRow><tableHeader><paragraph>A</paragraph></tableHeader></tableRow>\
+             <tableRow><tableCell><paragraph>one<hardBreak></hardBreak>two</paragraph>\
+             <paragraph>three<hardBreak></hardBreak>four</paragraph></tableCell></tableRow></table>"
+        );
+        // Outside a cell a line can end with `\`: <br> stays text
+        assert_eq!(xml("one<br>two"), "<paragraph>one<br>two</paragraph>");
+    }
+
     /// What the reader gives back: attribute order in the XML isn't fixed
     fn read(markdown: &str) -> String {
         write(markdown, None).expect("written").1
@@ -1157,7 +1216,7 @@ mod tests {
             - [x] Done\n- [ ] Open\n\n\
             ````rust\nlet s = \"```\";\n````\n\n\
             ---\n\n\
-            | Name | Note |\n| --- | --- |\n| A | x \\| y |\n\n\
+            | Name | Note |\n| --- | --- |\n| A | x \\| y |\n| B<br>b2 | One<br><br>Two |\n\n\
             <image alt=\"chart\" src=\"/api/spaces/s/attachments/a\" width=75/>\n\n\
             <linkPreview error=false href=\"https://wodo.dev\" loading=false/>\n\n\
             <wodoWidget config=\"{&quot;v&quot;:1,&quot;title&quot;:&quot;A &amp; &lt;B&gt;&quot;}\"/>";

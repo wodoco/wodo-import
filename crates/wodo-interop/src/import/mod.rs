@@ -96,6 +96,7 @@ pub fn build_space_from_export(
     maps: &ImportMaps,
 ) -> ImportBuildResult {
     let mut warnings: Vec<String> = Vec::new();
+    let fields = importable_fields(&export.fields, maps);
 
     // Fresh UUIDs for documents (Postgres PKs) and attachments (S3 keys +
     // attachments rows)
@@ -159,6 +160,7 @@ pub fn build_space_from_export(
 
         let remapped_labels = remap_label_deprecators(&export.labels, maps);
         build_labels(&mut txn, &config, &remapped_labels);
+        crate::fields::write_definitions(&mut txn, &config, &fields);
         build_milestones_absolute(&mut txn, &config, export);
         // View filters survive an import (unlike template instantiation):
         // cycle/label/milestone tokens carry over verbatim, user/team tokens
@@ -219,6 +221,7 @@ pub fn build_space_from_export(
                 now_ms,
                 &blob_uuid_map,
                 maps,
+                &fields,
                 &mut counters,
             );
         }
@@ -266,6 +269,7 @@ pub fn build_space_from_export(
                     now_ms,
                     &blob_uuid_map,
                     maps,
+                    &fields,
                     &mut counters,
                 );
             }
@@ -603,6 +607,7 @@ fn write_item(
     now_ms: i64,
     blob_uuid_map: &HashMap<String, String>,
     maps: &ImportMaps,
+    fields: &[crate::fields::FieldDef],
     counters: &mut ImportCounters,
 ) {
     let items_map = txn.get_or_insert_map("items");
@@ -633,6 +638,20 @@ fn write_item(
             Any::String(Arc::from(value_id.as_str())),
         );
     }
+    // Values for the space's fields that fit them (outside input: validated)
+    let values: HashMap<String, serde_json::Value> = item
+        .fields
+        .iter()
+        .filter(|(field_id, value)| {
+            fields.iter().any(|f| {
+                &f.id == *field_id
+                    && crate::fields::stored_value_from_json(value)
+                        .is_some_and(|v| crate::fields::is_valid(f.kind, &v))
+            })
+        })
+        .map(|(id, value)| (id.clone(), value.clone()))
+        .collect();
+    crate::fields::write_item_values(txn, &ymap, &values);
 
     for (key, value) in [
         ("due_date", &item.due_date),
@@ -1058,6 +1077,38 @@ fn trailing_number(name: &str) -> Option<i64> {
     } else {
         digits.chars().rev().collect::<String>().parse().ok()
     }
+}
+
+/// The export's fields as a space may hold them, deprecators mapped through
+/// the user ladder as for labels (an unmappable one is dropped, the
+/// deprecation kept). An uploaded export is outside input: a field with a
+/// name the app wouldn't accept is left out, and so are active fields past
+/// the space's limit.
+fn importable_fields(
+    fields: &[crate::fields::FieldDef],
+    maps: &ImportMaps,
+) -> Vec<crate::fields::FieldDef> {
+    let mut active = 0;
+    let mut importable = Vec::new();
+    for def in fields {
+        if !crate::fields::is_valid_name(&def.name) {
+            continue;
+        }
+        if !def.deprecated {
+            if active == crate::fields::MAX_ACTIVE_FIELDS {
+                continue;
+            }
+            active += 1;
+        }
+        let mut def = def.clone();
+        def.name = def.name.trim().to_string();
+        def.deprecated_by = def
+            .deprecated_by
+            .take()
+            .and_then(|by| maps.user_map.get(&by).cloned());
+        importable.push(def);
+    }
+    importable
 }
 
 /// Clone the export's labels with `deprecated_by` mapped through the user

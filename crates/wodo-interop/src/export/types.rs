@@ -10,6 +10,8 @@
 //! `author_name`, `edited_at`, `deleted_at`).
 //!
 //! 2026-07 (still v2, additive with serde defaults): document `discussions`.
+//! Custom field definitions (`fields`) and item field values
+//! (`ExportItem::fields`) are additive too: absent means none.
 //! Anchors export quote/prefix/suffix ONLY —
 //! relative positions encode source-doc CRDT identity and are re-derived
 //! eagerly at import time (quote match → fresh positions; no match →
@@ -28,6 +30,10 @@ pub struct SpaceExport {
     pub exported_at: String,
     pub space: ExportSpaceMetadata,
     pub labels: TemplateLabels,
+    /// Custom fields in display order, deprecated ones included. Additive v2
+    /// field — absent in older exports (serde default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<crate::fields::FieldDef>,
     pub milestones: ExportMilestones,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cycle_config: Option<TemplateCycleConfig>,
@@ -114,6 +120,9 @@ pub struct ExportItem {
     pub description_yjs: Option<String>,
     #[serde(default)]
     pub labels: HashMap<String, String>,
+    /// Custom field values: field id -> string | number. Additive v2 field.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub fields: HashMap<String, serde_json::Value>,
     #[serde(default)]
     pub assignee_user_ids: Vec<String>,
     #[serde(default)]

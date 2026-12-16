@@ -554,6 +554,7 @@ pub fn trello_to_space_export(src: &TrelloBoardData) -> TrelloConversion {
         };
 
         items.push(ExportItem {
+            fields: Default::default(),
             id: item_id,
             short_id: if card.id_short > 0 {
                 Some(card.id_short)
@@ -672,6 +673,7 @@ pub fn trello_to_space_export(src: &TrelloBoardData) -> TrelloConversion {
     };
 
     let export = SpaceExport {
+        fields: Default::default(),
         format: "wodo-space-export-v2".to_string(),
         exported_at: now,
         space,

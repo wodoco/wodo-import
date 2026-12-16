@@ -1,0 +1,15 @@
+[package]
+name = "yjs-guard"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Checks Yjs bytes from outside before yrs decodes them"
+
+[lints]
+workspace = true
+
+[dependencies]
+yrs = "0.19"
+
+[dev-dependencies]
+proptest = "1.9.0"

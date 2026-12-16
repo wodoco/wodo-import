@@ -4,7 +4,8 @@
 //! What markdown has is written as markdown: paragraphs, headings, bullet,
 //! numbered and task lists (nested lists indented under their item),
 //! blockquotes, code blocks, GFM tables, horizontal rules, hard breaks (a
-//! trailing `\`), and the bold, italic, strike, code and link marks. Every
+//! trailing `\`; in a table cell, which is one line, `<br>`, and `<br><br>`
+//! between paragraphs), and the bold, italic, strike, code and link marks. Every
 //! other node is a self-closing tag named after the editor node, at its
 //! position, with all its attributes: `<itemEmbed itemId="…"/>`,
 //! `<image src="…" alt="…" width=75/>`, `<wodoWidget config="…"/>`. String
@@ -71,12 +72,12 @@ fn block<T: ReadTxn>(txn: &T, node: XmlOut, depth: usize) -> Option<String> {
         }
     };
     let rendered = match elem.tag().as_ref() {
-        "paragraph" => inline(txn, &elem),
+        "paragraph" => inline(txn, &elem, HARD_BREAK),
         "heading" => {
             let level = attr_number(txn, &elem, "level")
                 .unwrap_or(1.0)
                 .clamp(1.0, 6.0) as usize;
-            let mut text = inline(txn, &elem);
+            let mut text = inline(txn, &elem, HARD_BREAK);
             // Trailing `#`s after a space would read as the heading's
             // closing sequence
             let start = text.trim_end_matches('#').len();
@@ -189,7 +190,7 @@ fn is_list(rendered: &str) -> bool {
             .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// GFM: the first row is the header row; a cell's paragraphs share its line
+/// GFM: the first row is the header row
 fn table<T: ReadTxn>(txn: &T, elem: &XmlElementRef, depth: usize) -> String {
     let rows: Vec<Vec<String>> = elem
         .children(txn)
@@ -197,12 +198,7 @@ fn table<T: ReadTxn>(txn: &T, elem: &XmlElementRef, depth: usize) -> String {
             XmlOut::Element(row) => Some(
                 row.children(txn)
                     .filter_map(|cell| match cell {
-                        XmlOut::Element(cell) => Some(
-                            blocks(txn, cell.children(txn), depth + 1)
-                                .join(" ")
-                                .replace('|', "\\|")
-                                .replace('\n', " "),
-                        ),
+                        XmlOut::Element(cell) => Some(cell_line(txn, &cell, depth + 1)),
                         _ => None,
                     })
                     .collect(),
@@ -219,15 +215,46 @@ fn table<T: ReadTxn>(txn: &T, elem: &XmlElementRef, depth: usize) -> String {
     out.join("\n")
 }
 
+/// A cell's content on its one line: a hard break is `<br>` and paragraphs
+/// are separated by `<br><br>`, the forms the writer reads back in a cell.
+/// Other blocks share the line as they are.
+fn cell_line<T: ReadTxn>(txn: &T, cell: &XmlElementRef, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return String::new();
+    }
+    cell.children(txn)
+        .filter_map(|child| match child {
+            XmlOut::Element(p) if p.tag().as_ref() == "paragraph" => {
+                Some(inline(txn, &p, CELL_HARD_BREAK))
+            }
+            other => block(txn, other, depth),
+        })
+        .filter(|rendered| !rendered.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(CELL_PARAGRAPH_BREAK)
+        .replace('|', "\\|")
+        .replace('\n', " ")
+}
+
+/// A hard break: a trailing `\`
+const HARD_BREAK: &str = "\\\n";
+
+/// A hard break and a paragraph break in a table cell, which is one line
+const CELL_HARD_BREAK: &str = "<br>";
+const CELL_PARAGRAPH_BREAK: &str = "<br><br>";
+
 /// The inline content of a paragraph or heading: text with marks, hard
-/// breaks, and inline nodes as tags. Spaces at its edges are left out:
-/// markdown has none (four leading ones would even make a code block).
-fn inline<T: ReadTxn>(txn: &T, elem: &XmlElementRef) -> String {
+/// breaks as `hard_break`, and inline nodes as tags. Spaces at its edges are
+/// left out: markdown has none (four leading ones would even make a code
+/// block).
+fn inline<T: ReadTxn>(txn: &T, elem: &XmlElementRef, hard_break: &str) -> String {
     let mut out = String::new();
     for child in elem.children(txn) {
         match child {
             XmlOut::Text(text) => out.push_str(&inline_text(txn, &text)),
-            XmlOut::Element(inner) if inner.tag().as_ref() == "hardBreak" => out.push_str("\\\n"),
+            XmlOut::Element(inner) if inner.tag().as_ref() == "hardBreak" => {
+                out.push_str(hard_break)
+            }
             XmlOut::Element(inner) => out.push_str(&tag(txn, &inner)),
             XmlOut::Fragment(_) => {}
         }
@@ -725,5 +752,31 @@ mod tests {
             }
         });
         assert_eq!(out, "| Name | Note |\n| --- | --- |\n| A | x \\| y |");
+    }
+
+    #[test]
+    fn a_cells_breaks_and_paragraphs_stay_on_its_line() {
+        let out = render(|txn, frag| {
+            let table = element(txn, frag, "table", &[]);
+            let header = element(txn, &table, "tableRow", &[]);
+            for name in ["Step", "Notes"] {
+                let cell = element(txn, &header, "tableHeader", &[]);
+                plain_paragraph(txn, &cell, name);
+            }
+            let row = element(txn, &table, "tableRow", &[]);
+            let broken = element(txn, &row, "tableCell", &[]);
+            let p = element(txn, &broken, "paragraph", &[]);
+            p.insert(txn, 0, XmlTextPrelim::new("First line"));
+            let _: XmlElementRef = p.insert(txn, 1, XmlElementPrelim::empty("hardBreak"));
+            p.insert(txn, 2, XmlTextPrelim::new("- second"));
+            let paragraphs = element(txn, &row, "tableCell", &[]);
+            plain_paragraph(txn, &paragraphs, "One");
+            plain_paragraph(txn, &paragraphs, "");
+            plain_paragraph(txn, &paragraphs, "Two");
+        });
+        assert_eq!(
+            out,
+            "| Step | Notes |\n| --- | --- |\n| First line<br>- second | One<br><br>Two |"
+        );
     }
 }

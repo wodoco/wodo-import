@@ -89,8 +89,19 @@ pub fn html_to_markdown(html: &str, image_urls: &HashMap<String, String>) -> Htm
             }
             Ok(Event::End(e)) => w.end(e.name().as_ref()),
             Ok(Event::Text(t)) => {
-                let text = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                // quick-xml 0.41 emits entity refs as their own GeneralRef
+                // events, so Text is literal — no unescaping needed here.
+                let text = t.decode().map(|c| c.into_owned()).unwrap_or_default();
                 w.text(&text);
+            }
+            Ok(Event::GeneralRef(e)) => {
+                // Resolve `&amp;` / `&#38;` (separate events in 0.41) back to the
+                // referenced character and emit it as text.
+                if let Ok(name) = e.decode() {
+                    if let Ok(ch) = quick_xml::escape::unescape(&format!("&{name};")) {
+                        w.text(&ch);
+                    }
+                }
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}      // comments/PIs/CDATA — Asana never sends them
@@ -292,9 +303,15 @@ impl Walker<'_> {
 /// Read one attribute's unescaped value.
 fn attr(e: &BytesStart, name: &[u8]) -> Option<String> {
     e.attributes().flatten().find_map(|a| {
-        (a.key.as_ref() == name)
-            .then(|| a.unescape_value().map(|v| v.into_owned()).ok())
-            .flatten()
+        if a.key.as_ref() != name {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&a.value);
+        Some(
+            quick_xml::escape::unescape(&raw)
+                .map(|v| v.into_owned())
+                .unwrap_or_else(|_| raw.into_owned()),
+        )
     })
 }
 
