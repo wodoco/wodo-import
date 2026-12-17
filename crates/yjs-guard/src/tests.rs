@@ -40,6 +40,15 @@ fn nested_arrays(depth: usize) -> Vec<u8> {
 }
 
 #[test]
+fn elements_are_blocks_and_values() {
+    // One block holding arrays 1, 2 and 3 deep, and the null inside them
+    assert_eq!(count_elements(&nested_arrays(3)).unwrap(), 5);
+    // A JSON block reads one string more than its length says
+    let json = [1, 1, 1, 0, JSON, 1, 1, b'a', 1, 1, b'1', 1, b'2', 0];
+    assert_eq!(count_elements(&json).unwrap(), 3);
+}
+
+#[test]
 fn counts_beyond_the_message_are_refused() {
     for claimed in [5, u32::MAX as u64, 1 << 36, u64::MAX] {
         let cases = [

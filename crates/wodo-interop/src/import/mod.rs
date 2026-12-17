@@ -225,6 +225,9 @@ pub fn build_space_from_export(
                 &mut counters,
             );
         }
+        let items_order: yrs::ArrayRef = txn.get_or_insert_array("items_order");
+        let active = export.items.iter().filter(|i| !i.deep_archived);
+        append_ids(&mut txn, &items_order, active.map(|i| i.id.as_str()));
 
         // Documents metadata (new UUIDs)
         build_documents_metadata(
@@ -273,6 +276,12 @@ pub fn build_space_from_export(
                     &mut counters,
                 );
             }
+            let items_order: yrs::ArrayRef = txn.get_or_insert_array("items_order");
+            append_ids(
+                &mut txn,
+                &items_order,
+                deep_items.iter().map(|i| i.id.as_str()),
+            );
             // Deep-archived items' comment threads live inside the archive doc
             write_comment_threads(
                 &mut txn,
@@ -555,11 +564,9 @@ fn build_discussions_doc(
                     blob_uuid_map,
                 );
             }
-
-            if !msg.deleted {
-                order.push_back(&mut txn, Any::String(Arc::from(msg.id.as_str())));
-            }
         }
+        let live = disc.messages.iter().filter(|m| !m.deleted);
+        append_ids(&mut txn, &order, live.map(|m| m.id.as_str()));
 
         // Anchors: eager re-anchoring. The reanchor call takes its own
         // transaction on the CONTENT doc (a different Doc — no conflict
@@ -597,7 +604,7 @@ fn build_discussions_doc(
     doc
 }
 
-/// Write one item into a doc's `items` map + `items_order` array.
+/// Write one item into a doc's `items` map. The caller fills `items_order`.
 #[allow(clippy::too_many_arguments)]
 fn write_item(
     txn: &mut yrs::TransactionMut,
@@ -611,8 +618,6 @@ fn write_item(
     counters: &mut ImportCounters,
 ) {
     let items_map = txn.get_or_insert_map("items");
-    let items_order: yrs::ArrayRef = txn.get_or_insert_array("items_order");
-
     let ymap: yrs::MapRef = items_map.insert(txn, item.id.as_str(), MapPrelim::default());
     set_str(txn, &ymap, "id", &item.id);
     set_str(txn, &ymap, "title", &item.title);
@@ -668,9 +673,7 @@ fn write_item(
 
     if !item.blocked_by.is_empty() {
         let arr: yrs::ArrayRef = ymap.insert(txn, "blocked_by", ArrayPrelim::default());
-        for blocker in &item.blocked_by {
-            arr.push_back(txn, Any::String(Arc::from(blocker.as_str())));
-        }
+        append_ids(txn, &arr, item.blocked_by.iter().map(|id| id.as_str()));
     }
 
     // Assignees through the mapping ladder: unresolvable refs are dropped
@@ -699,13 +702,9 @@ fn write_item(
     if !mapped_users.is_empty() || !mapped_teams.is_empty() {
         let assignees: yrs::MapRef = ymap.insert(txn, "assignees", MapPrelim::default());
         let users_arr: yrs::ArrayRef = assignees.insert(txn, "users", ArrayPrelim::default());
-        for uid in &mapped_users {
-            users_arr.push_back(txn, Any::String(Arc::from(uid.as_str())));
-        }
+        append_ids(txn, &users_arr, mapped_users.iter().map(|id| id.as_str()));
         let teams_arr: yrs::ArrayRef = assignees.insert(txn, "teams", ArrayPrelim::default());
-        for tid in &mapped_teams {
-            teams_arr.push_back(txn, Any::String(Arc::from(tid.as_str())));
-        }
+        append_ids(txn, &teams_arr, mapped_teams.iter().map(|id| id.as_str()));
     }
 
     if item.archived {
@@ -758,8 +757,21 @@ fn write_item(
         "updated_at",
         item.updated_at.as_deref().unwrap_or(now_str),
     );
+}
 
-    items_order.push_back(txn, Any::String(Arc::from(item.id.as_str())));
+/// Append IDs to a Yjs array in one insert. `push_back` walks the whole array
+/// on every call, which makes a loop of them quadratic.
+fn append_ids<'a>(
+    txn: &mut yrs::TransactionMut,
+    array: &yrs::ArrayRef,
+    ids: impl IntoIterator<Item = &'a str>,
+) {
+    let end = array.len(txn);
+    array.insert_range(
+        txn,
+        end,
+        ids.into_iter().map(|id| Any::String(Arc::from(id))),
+    );
 }
 
 /// Insert a string value into a Yjs map.
@@ -830,10 +842,12 @@ fn write_comment_threads<'a>(
                 &nil_author,
                 unmapped_authors,
             );
-            if comment.parent_id.is_none() && !comment.deleted {
-                order.push_back(txn, Any::String(Arc::from(comment.id.as_str())));
-            }
         }
+        let threads = item
+            .comments
+            .iter()
+            .filter(|c| c.parent_id.is_none() && !c.deleted);
+        append_ids(txn, &order, threads.map(|c| c.id.as_str()));
     }
 }
 
@@ -1224,13 +1238,9 @@ fn build_documents_metadata(
         if !owner_users.is_empty() || !owner_teams.is_empty() {
             let owners: yrs::MapRef = dmap.insert(txn, "owners", MapPrelim::default());
             let users_arr: yrs::ArrayRef = owners.insert(txn, "users", ArrayPrelim::default());
-            for uid in &owner_users {
-                users_arr.push_back(txn, Any::String(Arc::from(uid.as_str())));
-            }
+            append_ids(txn, &users_arr, owner_users.iter().map(|id| id.as_str()));
             let teams_arr: yrs::ArrayRef = owners.insert(txn, "teams", ArrayPrelim::default());
-            for tid in &owner_teams {
-                teams_arr.push_back(txn, Any::String(Arc::from(tid.as_str())));
-            }
+            append_ids(txn, &teams_arr, owner_teams.iter().map(|id| id.as_str()));
         }
 
         // Parent links: item/milestone UUIDs carry over verbatim, but only
@@ -1283,12 +1293,19 @@ fn build_documents_metadata(
             "updated_at",
             doc.updated_at.as_deref().unwrap_or(now_str),
         );
-        docs_order.push_back(txn, Any::String(Arc::from(new_id.as_str())));
     }
+    let new_ids = export
+        .documents
+        .iter()
+        .filter_map(|d| doc_id_map.get(&d.id));
+    append_ids(txn, &docs_order, new_ids.map(String::as_str));
 }
 
 /// External-tool → SpaceExport converters (Linear, …). Pure, DB-free.
 pub mod convert;
+
+/// Caps on what an import holds in memory.
+pub mod limits;
 
 /// Eager re-anchoring of discussion anchors against imported document text.
 pub mod reanchor;

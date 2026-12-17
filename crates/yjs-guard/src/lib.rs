@@ -48,13 +48,21 @@ pub fn check_state_vector(bytes: &[u8]) -> Result<(), Error> {
 
 /// Whether `bytes` is a v1 document update that is safe to decode
 pub fn check_update(bytes: &[u8]) -> Result<(), Error> {
+    count_elements(bytes).map(|_| ())
+}
+
+/// Checks an update like [`check_update`] and returns how many blocks and
+/// values it holds. Each takes as little as a byte here and far more decoded,
+/// so a caller that decodes many updates at once limits their sum.
+pub fn count_elements(bytes: &[u8]) -> Result<usize, Error> {
     let mut input = Cursor::new(bytes);
+    let mut elements = 0;
     for _ in 0..count(&mut input)? {
         let blocks = count(&mut input)?;
         let _client: u32 = input.read_var()?;
         let mut clock: u32 = input.read_var()?;
         for _ in 0..blocks {
-            clock = advance(clock, block(&mut input)?)?;
+            clock = advance(clock, block(&mut input, &mut elements)?)?;
         }
     }
     // Delete set: per client, ranges of a clock and a length
@@ -66,7 +74,7 @@ pub fn check_update(bytes: &[u8]) -> Result<(), Error> {
             advance(clock, length)?;
         }
     }
-    Ok(())
+    Ok(elements)
 }
 
 /// A number of elements. Every element takes at least a byte, so a count
@@ -97,7 +105,8 @@ fn id(input: &mut Cursor) -> Result<(), Error> {
 }
 
 /// Walks one block and returns how far it advances the client's clock.
-fn block(input: &mut Cursor) -> Result<u32, Error> {
+fn block(input: &mut Cursor, elements: &mut usize) -> Result<u32, Error> {
+    *elements += 1;
     let info = input.read_u8()?;
     match info {
         SKIP => return input.read_var(),
@@ -131,11 +140,11 @@ fn block(input: &mut Cursor) -> Result<u32, Error> {
             string(input)?;
         }
     }
-    content(input, info & 0b1111)
+    content(input, info & 0b1111, elements)
 }
 
 /// Walks a block's content and returns its length in clock units.
-fn content(input: &mut Cursor, tag: u8) -> Result<u32, Error> {
+fn content(input: &mut Cursor, tag: u8, elements: &mut usize) -> Result<u32, Error> {
     match tag {
         DELETED => return input.read_var(),
         JSON => {
@@ -144,13 +153,14 @@ fn content(input: &mut Cursor, tag: u8) -> Result<u32, Error> {
             for _ in 0..strings {
                 string(input)?;
             }
+            *elements += strings;
             return length(strings);
         }
         STRING => return length(string(input)?.encode_utf16().count()),
         ANY => {
             let values = count(input)?;
             for _ in 0..values {
-                value(input, 0)?;
+                value(input, 0, elements)?;
             }
             return length(values);
         }
@@ -171,7 +181,7 @@ fn content(input: &mut Cursor, tag: u8) -> Result<u32, Error> {
         }
         DOC => {
             string(input)?;
-            value(input, 0)?;
+            value(input, 0, elements)?;
         }
         MOVE => {
             let flags: i32 = input.read_var()?;
@@ -191,7 +201,8 @@ fn length(elements: usize) -> Result<u32, Error> {
 }
 
 /// Walks one plain value (`yrs::Any`).
-fn value(input: &mut Cursor, depth: usize) -> Result<(), Error> {
+fn value(input: &mut Cursor, depth: usize, elements: &mut usize) -> Result<(), Error> {
+    *elements += 1;
     if depth > MAX_VALUE_DEPTH {
         return Err(refused("a value nests too deep"));
     }
@@ -216,12 +227,12 @@ fn value(input: &mut Cursor, depth: usize) -> Result<(), Error> {
         118 => {
             for _ in 0..count(input)? {
                 string(input)?;
-                value(input, depth + 1)?;
+                value(input, depth + 1, elements)?;
             }
         }
         117 => {
             for _ in 0..count(input)? {
-                value(input, depth + 1)?;
+                value(input, depth + 1, elements)?;
             }
         }
         116 => {

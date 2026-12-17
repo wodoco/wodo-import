@@ -19,6 +19,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::export::types::SpaceExport;
+use crate::import::limits::{check_data_json, check_rich_text};
 
 /// Streaming writer for the import-wizard ZIP.
 ///
@@ -65,10 +66,11 @@ impl<W: Write + Seek> SpaceExportZip<W> {
     }
 
     /// Write `data.json` (the serialized export) and close the archive.
-    /// Returns the archive size in bytes.
+    /// Returns the archive size in bytes, or an error for an export the import
+    /// would refuse.
     pub fn finish(mut self, export: &SpaceExport) -> Result<u64, String> {
-        let json =
-            serde_json::to_vec_pretty(export).map_err(|e| format!("serialize export: {e}"))?;
+        let json = serde_json::to_vec(export).map_err(|e| format!("serialize export: {e}"))?;
+        check_data_json(&json).and_then(|()| check_rich_text(export))?;
         self.zip
             .start_file("data.json", self.options)
             .map_err(|e| format!("start data.json: {e}"))?;
