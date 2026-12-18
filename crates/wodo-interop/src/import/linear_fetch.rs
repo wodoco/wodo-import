@@ -21,14 +21,16 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{attachment_too_large, truncate};
+use super::fetch::{read_attachment, read_text, FetchBudget};
+use super::truncate;
 use crate::export::package::SpaceExportZip;
 use crate::import::convert::linear::{
     self, LinearComment, LinearCycle, LinearDocument, LinearIssue, LinearLabelRef, LinearProject,
-    LinearRelation, LinearTeam, LinearUser, LinearWorkflowState, LinearWorkspace,
+    LinearRef, LinearRelation, LinearTeam, LinearUser, LinearWorkflowState, LinearWorkspace,
 };
 
 /// Default Linear GraphQL endpoint.
@@ -171,10 +173,10 @@ fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn streams(team_key: &str) -> Vec<Stream> {
+fn streams(team_key: &str) -> [Stream; 10] {
     let tf = team_filter(team_key);
     let isf = issue_filter(team_key);
-    vec![
+    [
         Stream {
             name: "issues",
             root: "issues",
@@ -323,7 +325,7 @@ async fn gql(
         }
 
         let headers = parse_rate_headers(resp.headers());
-        let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let text = read_text(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "HTTP {}: {}",
@@ -412,9 +414,9 @@ fn parse_rate_headers(
 /// One paginated connection page extracted from a GraphQL `data` object.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Connection {
-    #[serde(default)]
-    nodes: Vec<Value>,
+struct Connection<T> {
+    #[serde(default = "Vec::new")]
+    nodes: Vec<T>,
     // Must map to GraphQL `pageInfo`; without the rename it silently defaults to
     // `has_next_page: false` and every stream stops after its first page.
     #[serde(default)]
@@ -440,7 +442,7 @@ struct PageInfo {
 /// `resume` maps `stream name → last end cursor` to continue an interrupted
 /// run; `checkpoint(stream, cursor)` is invoked after every page so the caller
 /// can persist progress.
-pub async fn run_linear_import<W: std::io::Write + std::io::Seek + Send>(
+pub async fn run_linear_import<W: tokio::io::AsyncWrite + Unpin + Send>(
     client: &reqwest::Client,
     sink: W,
     api_key: &str,
@@ -458,109 +460,36 @@ pub async fn run_linear_import<W: std::io::Write + std::io::Seek + Send>(
     let team = fetch_team(client, base_url, api_key, &opts.team_key).await?;
 
     // ── Each flat stream, paginated + resumable + auto-tuned ──────────────────
-    let mut raw: HashMap<&'static str, Vec<Value>> = HashMap::new();
-    for stream in streams(&opts.team_key) {
-        let mut nodes: Vec<Value> = Vec::new();
-        let mut cursor: Option<String> = resume.get(stream.name).cloned();
-        let mut page_size = opts.seed_page_size.clamp(5, opts.max_page_size);
-
-        loop {
-            // Throttle ahead of the call based on the last page's headers.
-            // (The first call has no headers yet ⇒ no sleep.)
-            let page = gql(
-                client,
-                base_url,
-                api_key,
-                &stream.query,
-                page_size,
-                cursor.as_deref(),
-            )
-            .await
-            .map_err(|e| format!("[{}] {e}", stream.name))?;
-
-            let conn: Connection =
-                serde_json::from_value(page.data.get(stream.root).cloned().ok_or_else(|| {
-                    format!("[{}] response missing `{}`", stream.name, stream.root)
-                })?)
-                .map_err(|e| format!("[{}] decode connection: {e}", stream.name))?;
-
-            let got = conn.nodes.len();
-            nodes.extend(conn.nodes);
-            cursor = conn.page_info.end_cursor.clone();
-
-            if let Some(c) = &cursor {
-                checkpoint(stream.name, c);
-            }
-
-            tracing::debug!(
-                "[{}] +{got} (total {}) next={} page_size={page_size} x_complexity={:?}",
-                stream.name,
-                nodes.len(),
-                conn.page_info.has_next_page,
-                page.x_complexity,
-            );
-
-            if !conn.page_info.has_next_page {
-                break;
-            }
-
-            // Auto-tune the next page size from this page's cost.
-            if let Some(xc) = page.x_complexity {
-                page_size =
-                    next_page_size(page_size, xc, opts.complexity_target, opts.max_page_size);
-            }
-
-            // Throttle between pages when the budget is low.
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            if let Some(sleep) = backoff(
-                page.complexity_remaining,
-                page.requests_remaining,
-                page.reset_epoch_ms,
-                now_ms,
-            ) {
-                tracing::warn!("[{}] low budget; sleeping {:?}", stream.name, sleep);
-                tokio::time::sleep(sleep).await;
-            }
-        }
-
-        raw.insert(stream.name, nodes);
-    }
+    let mut fetch = StreamFetch {
+        client,
+        base_url,
+        api_key,
+        opts,
+        resume,
+        checkpoint: &mut checkpoint,
+        budget: FetchBudget::default(),
+    };
+    let [issues, comments, attachments, issue_labels, workflow_states, cycles, issue_relations, projects, documents, users] =
+        streams(&opts.team_key);
+    let issues: Vec<LinearIssue> = fetch.all(issues).await?;
+    let comments: Vec<LinearComment> = fetch.all(comments).await?;
+    let mut attachments: Vec<AttachmentIssue> = fetch.all(attachments).await?;
+    let mut issue_labels: Vec<LinearLabelRef> = fetch.all(issue_labels).await?;
+    let workflow_states: Vec<LinearWorkflowState> = fetch.all(workflow_states).await?;
+    let cycles: Vec<LinearCycle> = fetch.all(cycles).await?;
+    let mut issue_relations: Vec<LinearRelation> = fetch.all(issue_relations).await?;
+    let projects: Vec<LinearProject> = fetch.all(projects).await?;
+    let documents: Vec<LinearDocument> = fetch.all(documents).await?;
+    let users: Vec<LinearUser> = fetch.all(users).await?;
 
     // ── Client-side join: relations/attachments have no team filter ───────────
-    let issue_ids: HashSet<String> = raw
-        .get("issues")
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-
-    let attachments_all = raw.remove("attachments").unwrap_or_default();
-    let attachments_in: Vec<Value> = attachments_all
-        .into_iter()
-        .filter(|a| ref_id(a, "issue").is_some_and(|id| issue_ids.contains(&id)))
-        .collect();
-
-    let relations_all = raw.remove("issueRelations").unwrap_or_default();
-    let relations_in: Vec<Value> = relations_all
-        .into_iter()
-        .filter(|r| {
-            ref_id(r, "issue").is_some_and(|id| issue_ids.contains(&id))
-                || ref_id(r, "relatedIssue").is_some_and(|id| issue_ids.contains(&id))
-        })
-        .collect();
-
-    // ── Deserialize the converter input structs from the raw streams ──────────
-    let issues: Vec<LinearIssue> = decode_nodes(raw.remove("issues"), "issues")?;
-    let comments: Vec<LinearComment> = decode_nodes(raw.remove("comments"), "comments")?;
-    let mut issue_labels: Vec<LinearLabelRef> =
-        decode_nodes(raw.remove("issueLabels"), "issueLabels")?;
-    let workflow_states: Vec<LinearWorkflowState> =
-        decode_nodes(raw.remove("workflowStates"), "workflowStates")?;
-    let cycles: Vec<LinearCycle> = decode_nodes(raw.remove("cycles"), "cycles")?;
-    let projects: Vec<LinearProject> = decode_nodes(raw.remove("projects"), "projects")?;
-    let documents: Vec<LinearDocument> = decode_nodes(raw.remove("documents"), "documents")?;
-    let users: Vec<LinearUser> = decode_nodes(raw.remove("users"), "users")?;
-    let issue_relations: Vec<LinearRelation> = decode_values(relations_in, "issueRelations")?;
+    let issue_ids: HashSet<&str> = issues.iter().map(|i| i.id.as_str()).collect();
+    let ours = |r: &Option<LinearRef>| {
+        r.as_ref()
+            .is_some_and(|r| issue_ids.contains(r.id.as_str()))
+    };
+    attachments.retain(|a| ours(&a.issue));
+    issue_relations.retain(|r| ours(&r.issue) || ours(&r.related_issue));
 
     // ── Fill in label defs referenced by issues but absent from the stream ────
     fetch_missing_labels(client, base_url, api_key, &issues, &mut issue_labels).await?;
@@ -582,7 +511,7 @@ pub async fn run_linear_import<W: std::io::Write + std::io::Seek + Send>(
     let counts = StreamCounts {
         issues: ws.issues.len(),
         comments: ws.comments.len(),
-        attachments_scanned: attachments_in.len(),
+        attachments_scanned: attachments.len(),
         issue_labels: ws.issue_labels.len(),
         workflow_states: ws.workflow_states.len(),
         cycles: ws.cycles.len(),
@@ -616,7 +545,7 @@ pub async fn run_linear_import<W: std::io::Write + std::io::Seek + Send>(
         match download_attachment(client, api_key, url).await {
             Ok(bytes) => {
                 size_by_att.insert(att_id.clone(), bytes.len());
-                zw.add_attachment(att_id, filename, &bytes)?;
+                zw.add_attachment(att_id, filename, &bytes).await?;
                 downloaded += 1;
             }
             Err(e) => warnings.push(format!("attachment {att_id} ({url}): download failed: {e}")),
@@ -633,7 +562,7 @@ pub async fn run_linear_import<W: std::io::Write + std::io::Seek + Send>(
         }
     }
 
-    let bytes_written = zw.finish(&export)?;
+    let bytes_written = zw.finish(&export).await?;
     let summary = counts.render(&export, downloaded);
 
     Ok(LinearImportOutput {
@@ -688,30 +617,97 @@ impl StreamCounts {
     }
 }
 
-/// Read a `{ id }`-shaped sub-object's id (camelCase field name in the raw JSON).
-fn ref_id(v: &Value, field: &str) -> Option<String> {
-    v.get(field)
-        .and_then(|r| r.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
+/// All of the attachment stream that is used: whose issue each belongs to
+#[derive(Deserialize, Serialize)]
+struct AttachmentIssue {
+    #[serde(default)]
+    issue: Option<LinearRef>,
 }
 
-/// Decode an optional raw node list into the converter's struct.
-fn decode_nodes<T: serde::de::DeserializeOwned>(
-    nodes: Option<Vec<Value>>,
-    name: &str,
-) -> Result<Vec<T>, String> {
-    decode_values(nodes.unwrap_or_default(), name)
+/// What fetching each of the streams takes.
+struct StreamFetch<'a, C> {
+    client: &'a reqwest::Client,
+    base_url: &'a str,
+    api_key: &'a str,
+    opts: &'a LinearImportOptions,
+    resume: &'a HashMap<String, String>,
+    checkpoint: &'a mut C,
+    budget: FetchBudget,
 }
 
-fn decode_values<T: serde::de::DeserializeOwned>(
-    values: Vec<Value>,
-    name: &str,
-) -> Result<Vec<T>, String> {
-    values
-        .into_iter()
-        .map(|v| serde_json::from_value(v).map_err(|e| format!("[{name}] decode node: {e}")))
-        .collect()
+impl<C: FnMut(&str, &str)> StreamFetch<'_, C> {
+    /// Fetch every page of a stream.
+    async fn all<T: DeserializeOwned + Serialize>(
+        &mut self,
+        stream: Stream,
+    ) -> Result<Vec<T>, String> {
+        let mut nodes: Vec<T> = Vec::new();
+        let mut cursor: Option<String> = self.resume.get(stream.name).cloned();
+        let max_page_size = self.opts.max_page_size;
+        let mut page_size = self.opts.seed_page_size.clamp(5, max_page_size);
+
+        loop {
+            let mut page = gql(
+                self.client,
+                self.base_url,
+                self.api_key,
+                &stream.query,
+                page_size,
+                cursor.as_deref(),
+            )
+            .await
+            .map_err(|e| format!("[{}] {e}", stream.name))?;
+
+            let conn = page
+                .data
+                .get_mut(stream.root)
+                .map(Value::take)
+                .ok_or_else(|| format!("[{}] response missing `{}`", stream.name, stream.root))?;
+            let conn: Connection<T> = serde_json::from_value(conn)
+                .map_err(|e| format!("[{}] decode connection: {e}", stream.name))?;
+
+            let got = conn.nodes.len();
+            self.budget
+                .keep(&conn.nodes)
+                .map_err(|e| format!("[{}] {e}", stream.name))?;
+            nodes.extend(conn.nodes);
+            cursor = conn.page_info.end_cursor;
+
+            if let Some(c) = &cursor {
+                (self.checkpoint)(stream.name, c);
+            }
+
+            tracing::debug!(
+                "[{}] +{got} (total {}) next={} page_size={page_size} x_complexity={:?}",
+                stream.name,
+                nodes.len(),
+                conn.page_info.has_next_page,
+                page.x_complexity,
+            );
+
+            if !conn.page_info.has_next_page {
+                return Ok(nodes);
+            }
+
+            // Auto-tune the next page size from this page's cost.
+            if let Some(xc) = page.x_complexity {
+                page_size =
+                    next_page_size(page_size, xc, self.opts.complexity_target, max_page_size);
+            }
+
+            // Throttle between pages when the budget is low.
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Some(sleep) = backoff(
+                page.complexity_remaining,
+                page.requests_remaining,
+                page.reset_epoch_ms,
+                now_ms,
+            ) {
+                tracing::warn!("[{}] low budget; sleeping {:?}", stream.name, sleep);
+                tokio::time::sleep(sleep).await;
+            }
+        }
+    }
 }
 
 /// Fetch the team meta (single object) by key.
@@ -789,7 +785,7 @@ async fn fetch_missing_labels(
         )
         .await
         .map_err(|e| format!("[issueLabels backfill] {e}"))?;
-        let conn: Connection = serde_json::from_value(
+        let conn: Connection<Value> = serde_json::from_value(
             page.data
                 .get("issueLabels")
                 .cloned()
@@ -827,14 +823,7 @@ async fn download_attachment(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    if let Some(reason) = resp.content_length().and_then(attachment_too_large) {
-        return Err(reason);
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if let Some(reason) = attachment_too_large(bytes.len() as u64) {
-        return Err(reason);
-    }
-    Ok(bytes.to_vec())
+    read_attachment(resp).await
 }
 
 // =============================================================================
@@ -854,7 +843,7 @@ mod tests {
             "nodes": [1, 2],
             "pageInfo": { "hasNextPage": true, "endCursor": "abc" }
         });
-        let c: Connection = serde_json::from_value(v).unwrap();
+        let c: Connection<Value> = serde_json::from_value(v).unwrap();
         assert_eq!(c.nodes.len(), 2);
         assert!(c.page_info.has_next_page, "pageInfo must deserialize");
         assert_eq!(c.page_info.end_cursor.as_deref(), Some("abc"));
@@ -929,8 +918,8 @@ mod tests {
     /// Offline convert→zip over the local golden sample. No network: loads the
     /// `tests/fixtures/linear/*.json` streams, converts, and packages a ZIP that
     /// imports cleanly. No-ops in CI when the fixtures are absent.
-    #[test]
-    fn golden_sample_convert_to_importable_zip() {
+    #[tokio::test]
+    async fn golden_sample_convert_to_importable_zip() {
         use crate::export::package::write_space_export_zip;
         use crate::import::{build_space_from_export, ImportMaps};
         use std::io::Read;
@@ -952,7 +941,9 @@ mod tests {
             .iter()
             .map(|a| (a.id.clone(), a.filename.clone(), Vec::new()))
             .collect();
-        let zip = write_space_export_zip(&conversion.export, &blobs).unwrap();
+        let zip = write_space_export_zip(&conversion.export, &blobs)
+            .await
+            .unwrap();
         assert!(zip.starts_with(b"PK"));
 
         // The ZIP's data.json must round-trip and import without panicking.

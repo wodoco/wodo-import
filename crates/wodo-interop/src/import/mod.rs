@@ -1307,6 +1307,9 @@ pub mod convert;
 /// Caps on what an import holds in memory.
 pub mod limits;
 
+/// Reading tracker responses within limits
+mod fetch;
+
 /// Eager re-anchoring of discussion anchors against imported document text.
 pub mod reanchor;
 
@@ -1327,18 +1330,6 @@ pub mod asana_fetch;
 /// pathological sources. Oversize files are skipped with a warning.
 pub const MAX_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 
-/// `Some(reason)` when an attachment of `len` bytes exceeds the cap. Checked
-/// against the Content-Length before the body read AND the actual bytes after
-/// (servers don't always declare a length). Shared by the fetchers.
-pub(crate) fn attachment_too_large(len: u64) -> Option<String> {
-    (len > MAX_ATTACHMENT_BYTES).then(|| {
-        format!(
-            "{len} bytes exceeds the {} MB attachment cap",
-            MAX_ATTACHMENT_BYTES / (1024 * 1024)
-        )
-    })
-}
-
 /// Truncate `s` to at most `n` bytes for inclusion in an error/log message,
 /// appending `…` when shortened. Backs up to a UTF-8 char boundary first, so a
 /// non-ASCII byte at offset `n` (accented text or an emoji in an error body)
@@ -1356,20 +1347,12 @@ pub(crate) fn truncate(s: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{attachment_too_large, truncate, MAX_ATTACHMENT_BYTES};
+    use super::truncate;
 
     #[test]
     fn truncate_backs_up_to_char_boundary() {
         assert_eq!(truncate("hello", 10), "hello"); // within limit → unchanged
         assert_eq!(truncate("é", 1), "…"); // byte 1 splits é → back up to 0
         assert_eq!(truncate("a😀b", 2), "a…"); // byte 2 splits the emoji → "a"
-    }
-
-    #[test]
-    fn attachment_cap_boundary() {
-        assert_eq!(attachment_too_large(0), None);
-        assert_eq!(attachment_too_large(MAX_ATTACHMENT_BYTES), None); // cap is inclusive
-        let msg = attachment_too_large(MAX_ATTACHMENT_BYTES + 1).expect("over cap");
-        assert!(msg.contains("50 MB"), "names the cap: {msg}");
     }
 }

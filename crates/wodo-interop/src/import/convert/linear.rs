@@ -19,7 +19,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::export::types::{
@@ -39,12 +39,12 @@ const NS_LINEAR: Uuid = Uuid::from_u128(0x4c696e6561725f776f646f5f636e7674u128);
 // =============================================================================
 
 /// A reference to another Linear entity by id (e.g. `state: { id }`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LinearRef {
     pub id: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearTeam {
     pub id: String,
@@ -56,7 +56,7 @@ pub struct LinearTeam {
     pub issue_estimation_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LinearLabelRef {
     pub id: String,
     #[serde(default)]
@@ -69,20 +69,20 @@ pub struct LinearLabelRef {
     pub parent: Option<LinearLabelParent>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LinearLabelParent {
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LinearLabelNodes {
     #[serde(default)]
     pub nodes: Vec<LinearLabelRef>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearIssue {
     pub id: String,
@@ -126,7 +126,7 @@ pub struct LinearIssue {
     pub labels: LinearLabelNodes,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearComment {
     pub id: String,
@@ -144,7 +144,7 @@ pub struct LinearComment {
     pub issue: Option<LinearRef>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearWorkflowState {
     pub id: String,
@@ -159,7 +159,7 @@ pub struct LinearWorkflowState {
     pub color: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearCycle {
     pub id: String,
@@ -175,7 +175,7 @@ pub struct LinearCycle {
     pub completed_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearProjectMilestone {
     pub id: String,
@@ -185,13 +185,13 @@ pub struct LinearProjectMilestone {
     pub target_date: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LinearProjectMilestoneNodes {
     #[serde(default)]
     pub nodes: Vec<LinearProjectMilestone>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearProject {
     pub id: String,
@@ -203,7 +203,7 @@ pub struct LinearProject {
     pub project_milestones: LinearProjectMilestoneNodes,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearDocument {
     pub id: String,
@@ -219,7 +219,7 @@ pub struct LinearDocument {
     pub creator: Option<LinearRef>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearUser {
     pub id: String,
@@ -233,7 +233,7 @@ pub struct LinearUser {
     pub admin: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LinearRelation {
     pub id: String,
@@ -1902,7 +1902,7 @@ mod tests {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 return Vec::new();
             };
-            #[derive(Deserialize)]
+            #[derive(Deserialize, Serialize)]
             struct Stream<T> {
                 #[serde(default = "Vec::new")]
                 nodes: Vec<T>,

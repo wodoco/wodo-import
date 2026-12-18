@@ -19,9 +19,10 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::{attachment_too_large, truncate};
+use super::fetch::{read_attachment, read_text, FetchBudget};
+use super::truncate;
 use crate::export::package::SpaceExportZip;
 use crate::import::convert::trello::{
     self, TrelloBoard, TrelloBoardData, TrelloCard, TrelloCommentAction, TrelloCustomField,
@@ -155,7 +156,7 @@ async fn get_json(
             continue;
         }
 
-        let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let text = read_text(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "HTTP {}: {}",
@@ -204,20 +205,13 @@ async fn download_attachment(
         if !status.is_success() {
             return Err(format!("HTTP {}", status.as_u16()));
         }
-        if let Some(reason) = resp.content_length().and_then(attachment_too_large) {
-            return Err(reason);
-        }
-        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-        if let Some(reason) = attachment_too_large(bytes.len() as u64) {
-            return Err(reason);
-        }
-        return Ok(bytes.to_vec());
+        return read_attachment(resp).await;
     }
     Err("too many 429 retries".to_string())
 }
 
 /// The board call's decoded shape: metadata + inlined definitions.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 struct BoardResponse {
     id: String,
     #[serde(default)]
@@ -241,7 +235,7 @@ struct BoardResponse {
 /// `resume` may carry `before` cursors under `"cards"` / `"actions"`;
 /// `checkpoint(stream, cursor)` fires after every page so the CLI can persist
 /// progress. The server passes an empty map + a no-op.
-pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
+pub async fn run_trello_import<W: tokio::io::AsyncWrite + Unpin + Send>(
     client: &reqwest::Client,
     sink: W,
     key: &str,
@@ -257,6 +251,8 @@ pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
     }
     let page_size = opts.page_size.clamp(1, 1000);
 
+    let mut budget = FetchBudget::default();
+
     // ── Board: metadata + lists + members + custom-field definitions ─────────
     let url = format!(
         "{base}/1/boards/{board_ref}?lists=all&members=all&customFields=true&fields=name,desc"
@@ -266,6 +262,9 @@ pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
         .map_err(|e| format!("[board] {e}"))?;
     let board_resp: BoardResponse =
         serde_json::from_str(&text).map_err(|e| format!("[board] decode: {e}"))?;
+    budget
+        .keep(&board_resp)
+        .map_err(|e| format!("[board] {e}"))?;
     let board_id = board_resp.id.clone();
 
     // Labels via the dedicated endpoint — the nested variant caps at 50.
@@ -275,6 +274,7 @@ pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
         .map_err(|e| format!("[labels] {e}"))?;
     let labels: Vec<TrelloLabel> =
         serde_json::from_str(&text).map_err(|e| format!("[labels] decode: {e}"))?;
+    budget.keep(&labels).map_err(|e| format!("[labels] {e}"))?;
 
     // ── Cards: paged backwards by creation with `before` ─────────────────────
     let mut cards: Vec<TrelloCard> = Vec::new();
@@ -291,6 +291,7 @@ pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
             .map_err(|e| format!("[cards] {e}"))?;
         let page: Vec<TrelloCard> =
             serde_json::from_str(&text).map_err(|e| format!("[cards] decode: {e}"))?;
+        budget.keep(&page).map_err(|e| format!("[cards] {e}"))?;
         if page.is_empty() {
             break;
         }
@@ -322,6 +323,7 @@ pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
             .map_err(|e| format!("[actions] {e}"))?;
         let page: Vec<TrelloCommentAction> =
             serde_json::from_str(&text).map_err(|e| format!("[actions] decode: {e}"))?;
+        budget.keep(&page).map_err(|e| format!("[actions] {e}"))?;
         if page.is_empty() {
             break;
         }
@@ -373,7 +375,7 @@ pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
         };
         match download_attachment(client, key, token, url).await {
             Ok(bytes) => {
-                zw.add_attachment(att_id, filename, &bytes)?;
+                zw.add_attachment(att_id, filename, &bytes).await?;
                 size_by_att.insert(att_id.clone(), bytes.len() as i64);
                 downloaded += 1;
             }
@@ -389,7 +391,7 @@ pub async fn run_trello_import<W: std::io::Write + std::io::Seek + Send>(
         }
     }
 
-    let bytes_written = zw.finish(&export)?;
+    let bytes_written = zw.finish(&export).await?;
     let comment_count: usize = export.items.iter().map(|i| i.comments.len()).sum();
     let summary = format!(
         "Trello import summary:\n\

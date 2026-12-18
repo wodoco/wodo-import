@@ -21,7 +21,7 @@ pulldown-cmark = "0.12"
 
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 
 # IDs & encoding
 uuid = { workspace = true }

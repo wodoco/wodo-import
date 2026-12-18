@@ -23,7 +23,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{attachment_too_large, truncate};
+use super::fetch::{read_attachment, read_text, FetchBudget};
+use super::truncate;
 use crate::export::package::SpaceExportZip;
 use crate::import::convert::jira::{self, JiraIssue, JiraProject};
 
@@ -83,7 +84,7 @@ fn jql_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
-/// One decoded `/search/jql` page: the raw issue values, whether it's the last
+/// One decoded `/search/jql` page: the issues, whether it's the last
 /// page, and the token for the next one. `is_last` OR a missing `next_token`
 /// terminates the loop (Jira sets `isLast` on the final page and may also stop
 /// emitting a token).
@@ -91,7 +92,7 @@ fn jql_escape(s: &str) -> String {
 #[serde(rename_all = "camelCase")]
 struct SearchPage {
     #[serde(default)]
-    issues: Vec<Value>,
+    issues: Vec<JiraIssue>,
     #[serde(default)]
     is_last: bool,
     #[serde(default)]
@@ -148,7 +149,7 @@ async fn search_page(
             continue;
         }
 
-        let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let text = read_text(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "HTTP {}: {}",
@@ -189,7 +190,7 @@ async fn fetch_project(
         .await
         .map_err(|e| format!("project request failed: {e}"))?;
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+    let text = read_text(resp).await?;
     if !status.is_success() {
         return Err(format!(
             "project HTTP {}: {}",
@@ -216,14 +217,7 @@ async fn download_attachment(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    if let Some(reason) = resp.content_length().and_then(attachment_too_large) {
-        return Err(reason);
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if let Some(reason) = attachment_too_large(bytes.len() as u64) {
-        return Err(reason);
-    }
-    Ok(bytes.to_vec())
+    read_attachment(resp).await
 }
 
 // =============================================================================
@@ -237,7 +231,7 @@ async fn download_attachment(
 /// after every page so the caller can persist progress. (Jira page tokens can be
 /// short-lived, so resume is best-effort — a stale token simply restarts the
 /// search from the beginning on the next run.)
-pub async fn run_jira_import<W: std::io::Write + std::io::Seek + Send>(
+pub async fn run_jira_import<W: tokio::io::AsyncWrite + Unpin + Send>(
     client: &reqwest::Client,
     sink: W,
     email: &str,
@@ -250,7 +244,8 @@ pub async fn run_jira_import<W: std::io::Write + std::io::Seek + Send>(
     let page_size = opts.page_size.max(1);
 
     // ── Issues: one denormalized, token-paginated stream ──────────────────────
-    let mut issue_values: Vec<Value> = Vec::new();
+    let mut budget = FetchBudget::default();
+    let mut issues: Vec<JiraIssue> = Vec::new();
     let mut token: Option<String> = resume.get("issues").cloned().filter(|t| !t.is_empty());
 
     loop {
@@ -268,7 +263,10 @@ pub async fn run_jira_import<W: std::io::Write + std::io::Seek + Send>(
 
         let done = page.done();
         let got = page.issues.len();
-        issue_values.extend(page.issues);
+        budget
+            .keep(&page.issues)
+            .map_err(|e| format!("[issues] {e}"))?;
+        issues.extend(page.issues);
 
         if let Some(t) = page.next_page_token.as_deref().filter(|t| !t.is_empty()) {
             checkpoint("issues", t);
@@ -277,7 +275,7 @@ pub async fn run_jira_import<W: std::io::Write + std::io::Seek + Send>(
 
         tracing::debug!(
             "[issues] +{got} (total {}) is_last={} next={}",
-            issue_values.len(),
+            issues.len(),
             page.is_last,
             token.is_some(),
         );
@@ -286,12 +284,6 @@ pub async fn run_jira_import<W: std::io::Write + std::io::Seek + Send>(
             break;
         }
     }
-
-    // ── Deserialize each raw issue into the converter input ───────────────────
-    let issues: Vec<JiraIssue> = issue_values
-        .into_iter()
-        .map(|v| serde_json::from_value(v).map_err(|e| format!("[issues] decode issue: {e}")))
-        .collect::<Result<_, _>>()?;
 
     // ── Project meta: prefer the REST project endpoint, fall back to the first
     //    issue's embedded `fields.project` ─────────────────────────────────────
@@ -327,7 +319,7 @@ pub async fn run_jira_import<W: std::io::Write + std::io::Seek + Send>(
         };
         match download_attachment(client, email, api_token, url).await {
             Ok(bytes) => {
-                zw.add_attachment(att_id, filename, &bytes)?;
+                zw.add_attachment(att_id, filename, &bytes).await?;
                 downloaded += 1;
             }
             Err(e) => warnings.push(format!("attachment {att_id} ({url}): download failed: {e}")),
@@ -335,7 +327,7 @@ pub async fn run_jira_import<W: std::io::Write + std::io::Seek + Send>(
     }
 
     // Jira already supplied size/mime, so no size backfill is needed.
-    let bytes_written = zw.finish(&export)?;
+    let bytes_written = zw.finish(&export).await?;
     let summary = format!(
         "Jira import summary:\n\
          \x20 project:         {} ({})\n\
@@ -406,7 +398,7 @@ mod tests {
     #[test]
     fn page_done_on_is_last() {
         let page: SearchPage = serde_json::from_value(serde_json::json!({
-            "issues": [{"id": "1"}],
+            "issues": [{"id": "1", "key": "K-1"}],
             "isLast": true,
             "nextPageToken": "still-here"
         }))
@@ -422,7 +414,7 @@ mod tests {
     fn page_done_on_absent_token() {
         // No isLast, no token ⇒ done (the real `/search/jql` final page).
         let page: SearchPage = serde_json::from_value(serde_json::json!({
-            "issues": [{"id": "1"}]
+            "issues": [{"id": "1", "key": "K-1"}]
         }))
         .unwrap();
         assert!(!page.is_last);
@@ -433,7 +425,7 @@ mod tests {
     #[test]
     fn page_continues_with_token_and_not_last() {
         let page: SearchPage = serde_json::from_value(serde_json::json!({
-            "issues": [{"id": "1"}, {"id": "2"}],
+            "issues": [{"id": "1", "key": "K-1"}, {"id": "2", "key": "K-2"}],
             "isLast": false,
             "nextPageToken": "next-tok"
         }))
@@ -450,12 +442,12 @@ mod tests {
     fn page_loop_accumulates_until_done() {
         // Two non-final pages then a final page (isLast).
         let pages = vec![
-            serde_json::json!({"issues":[{"id":"1"},{"id":"2"}],"isLast":false,"nextPageToken":"t1"}),
-            serde_json::json!({"issues":[{"id":"3"}],"isLast":false,"nextPageToken":"t2"}),
-            serde_json::json!({"issues":[{"id":"4"},{"id":"5"}],"isLast":true,"nextPageToken":null}),
+            serde_json::json!({"issues":[{"id": "1", "key": "K-1"},{"id": "2", "key": "K-2"}],"isLast":false,"nextPageToken":"t1"}),
+            serde_json::json!({"issues":[{"id": "3", "key": "K-3"}],"isLast":false,"nextPageToken":"t2"}),
+            serde_json::json!({"issues":[{"id": "4", "key": "K-4"},{"id": "5", "key": "K-5"}],"isLast":true,"nextPageToken":null}),
         ];
 
-        let mut all: Vec<Value> = Vec::new();
+        let mut all: Vec<JiraIssue> = Vec::new();
         let mut token: Option<String> = None;
         let mut tokens_seen_by_request: Vec<Option<String>> = Vec::new();
         let mut checkpoints: Vec<String> = Vec::new();

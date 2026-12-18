@@ -22,9 +22,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-use super::{attachment_too_large, truncate};
+use super::fetch::{read_attachment, read_text, FetchBudget};
+use super::truncate;
 use crate::export::package::SpaceExportZip;
 use crate::import::convert::asana::{
     self, AsanaAttachment, AsanaProject, AsanaProjectData, AsanaStory, AsanaTask, AsanaUser,
@@ -173,7 +174,7 @@ async fn get_json(client: &reqwest::Client, url: &str, pat: &str) -> Result<Stri
             continue;
         }
 
-        let text = resp.text().await.map_err(|e| format!("read body: {e}"))?;
+        let text = read_text(resp).await?;
         if !status.is_success() {
             return Err(format!(
                 "HTTP {}: {}",
@@ -200,7 +201,8 @@ async fn get_single<T: DeserializeOwned>(
 /// GET all pages of a collection, following `next_page.offset`. `base_url`
 /// already carries its query string; `limit`/`offset` are appended. `resume`
 /// seeds the first offset; `checkpoint(stream, offset)` fires per page.
-async fn get_all_pages<T: DeserializeOwned>(
+#[allow(clippy::too_many_arguments)]
+async fn get_all_pages<T: DeserializeOwned + Serialize>(
     client: &reqwest::Client,
     base_url: &str,
     pat: &str,
@@ -208,6 +210,7 @@ async fn get_all_pages<T: DeserializeOwned>(
     stream: &str,
     resume: &HashMap<String, String>,
     checkpoint: &mut impl FnMut(&str, &str),
+    budget: &mut FetchBudget,
 ) -> Result<Vec<T>, String> {
     let mut out: Vec<T> = Vec::new();
     let mut offset: Option<String> = resume.get(stream).cloned().filter(|c| !c.is_empty());
@@ -222,6 +225,9 @@ async fn get_all_pages<T: DeserializeOwned>(
             .map_err(|e| format!("[{stream}] {e}"))?;
         let page: Page<T> =
             serde_json::from_str(&text).map_err(|e| format!("[{stream}] decode: {e}"))?;
+        budget
+            .keep(&page.data)
+            .map_err(|e| format!("[{stream}] {e}"))?;
         out.extend(page.data);
         offset = page
             .next_page
@@ -256,14 +262,7 @@ async fn download_attachment(
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
     }
-    if let Some(reason) = resp.content_length().and_then(attachment_too_large) {
-        return Err(reason);
-    }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    if let Some(reason) = attachment_too_large(bytes.len() as u64) {
-        return Err(reason);
-    }
-    Ok(bytes.to_vec())
+    read_attachment(resp).await
 }
 
 // =============================================================================
@@ -276,7 +275,7 @@ async fn download_attachment(
 /// offset under `"tasks"` (offset tokens expire, so resume is best-effort —
 /// a stale token restarts from the beginning); `checkpoint(stream, offset)`
 /// fires after every task page. The server passes an empty map + a no-op.
-pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
+pub async fn run_asana_import<W: tokio::io::AsyncWrite + Unpin + Send>(
     client: &reqwest::Client,
     sink: W,
     pat: &str,
@@ -292,6 +291,8 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
     let page_size = opts.page_size.clamp(1, 100);
     let mut warnings: Vec<String> = Vec::new();
 
+    let mut budget = FetchBudget::default();
+
     // ── Project + sections + custom-field settings ────────────────────────────
     let project: AsanaProject = get_single(
         client,
@@ -302,6 +303,9 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
     )
     .await
     .map_err(|e| format!("[project] {e}"))?;
+    budget
+        .keep(&project)
+        .map_err(|e| format!("[project] {e}"))?;
 
     let sections = get_all_pages(
         client,
@@ -311,6 +315,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
         "sections",
         &HashMap::new(),
         &mut |_, _| {},
+        &mut budget,
     )
     .await?;
 
@@ -324,6 +329,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
         "custom_field_settings",
         &HashMap::new(),
         &mut |_, _| {},
+        &mut budget,
     )
     .await?;
 
@@ -336,6 +342,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
         "tasks",
         resume,
         &mut checkpoint,
+        &mut budget,
     )
     .await?;
 
@@ -362,6 +369,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
             "subtasks",
             &HashMap::new(),
             &mut |_, _| {},
+            &mut budget,
         )
         .await?;
         for sub in subtasks.into_iter().rev() {
@@ -386,6 +394,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
             "stories",
             &HashMap::new(),
             &mut |_, _| {},
+            &mut budget,
         )
         .await?;
         if !stories.is_empty() {
@@ -399,6 +408,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
             "attachments",
             &HashMap::new(),
             &mut |_, _| {},
+            &mut budget,
         )
         .await?;
         if !atts.is_empty() {
@@ -445,7 +455,10 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
         )
         .await
         {
-            Ok(u) => users.push(u),
+            Ok(u) => {
+                budget.keep(&u).map_err(|e| format!("[users] {e}"))?;
+                users.push(u);
+            }
             // Deactivated/deleted accounts 404 — names survive via the
             // per-comment snapshots; the mapping ladder just won't match.
             Err(e) => warnings.push(format!("user {gid}: lookup failed ({e})")),
@@ -483,7 +496,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
         };
         match download_attachment(client, base, pat, attachment_gid).await {
             Ok(bytes) => {
-                zw.add_attachment(att_id, filename, &bytes)?;
+                zw.add_attachment(att_id, filename, &bytes).await?;
                 size_by_att.insert(att_id.clone(), bytes.len() as i64);
                 downloaded += 1;
             }
@@ -501,7 +514,7 @@ pub async fn run_asana_import<W: std::io::Write + std::io::Seek + Send>(
         }
     }
 
-    let bytes_written = zw.finish(&export)?;
+    let bytes_written = zw.finish(&export).await?;
     let comment_count: usize = export.items.iter().map(|i| i.comments.len()).sum();
     let summary = format!(
         "Asana import summary:\n\

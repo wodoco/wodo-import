@@ -30,6 +30,14 @@ const TRELLO_CURSORS_FILE: &str = "trello-cursors.json";
 /// Filename under `--state-dir` holding the Asana resume offset.
 const ASANA_CURSORS_FILE: &str = "asana-cursors.json";
 
+/// The archive file at `path`, written as the fetch streams it.
+async fn create_archive(path: &std::path::Path) -> Result<tokio::io::BufWriter<tokio::fs::File>> {
+    let file = tokio::fs::File::create(path)
+        .await
+        .with_context(|| format!("creating {}", path.display()))?;
+    Ok(tokio::io::BufWriter::new(file))
+}
+
 /// Options for one import run (built by the bin from CLI flags).
 pub struct RunOpts {
     /// Linear team key (e.g. `WMT`).
@@ -75,11 +83,11 @@ pub async fn run(opts: RunOpts) -> Result<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(format!("{}-export.zip", opts.team)));
 
-    // Dry run: stream into an in-memory buffer and discard it (no file written).
+    // Dry run: stream the archive into nothing (no file written).
     if opts.dry_run {
         let output = run_linear_import(
             &client,
-            std::io::Cursor::new(Vec::new()),
+            tokio::io::sink(),
             &api_key,
             &fetch_opts,
             &resume,
@@ -97,10 +105,7 @@ pub async fn run(opts: RunOpts) -> Result<()> {
     }
 
     // Stream the archive straight to disk — never holds the whole ZIP in memory.
-    let sink = std::io::BufWriter::new(
-        std::fs::File::create(&out_path)
-            .with_context(|| format!("creating {}", out_path.display()))?,
-    );
+    let sink = create_archive(&out_path).await?;
     let output = run_linear_import(&client, sink, &api_key, &fetch_opts, &resume, checkpoint)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -168,7 +173,7 @@ pub async fn run_jira(opts: JiraRunOpts) -> Result<()> {
     if opts.dry_run {
         let output = run_jira_import(
             &client,
-            std::io::Cursor::new(Vec::new()),
+            tokio::io::sink(),
             &email,
             &api_token,
             &fetch_opts,
@@ -186,10 +191,7 @@ pub async fn run_jira(opts: JiraRunOpts) -> Result<()> {
         return Ok(());
     }
 
-    let sink = std::io::BufWriter::new(
-        std::fs::File::create(&out_path)
-            .with_context(|| format!("creating {}", out_path.display()))?,
-    );
+    let sink = create_archive(&out_path).await?;
     let output = run_jira_import(
         &client,
         sink,
@@ -259,7 +261,7 @@ pub async fn run_trello(opts: TrelloRunOpts) -> Result<()> {
     if opts.dry_run {
         let output = run_trello_import(
             &client,
-            std::io::Cursor::new(Vec::new()),
+            tokio::io::sink(),
             &key,
             &token,
             &fetch_opts,
@@ -277,10 +279,7 @@ pub async fn run_trello(opts: TrelloRunOpts) -> Result<()> {
         return Ok(());
     }
 
-    let sink = std::io::BufWriter::new(
-        std::fs::File::create(&out_path)
-            .with_context(|| format!("creating {}", out_path.display()))?,
-    );
+    let sink = create_archive(&out_path).await?;
     let output = run_trello_import(
         &client,
         sink,
@@ -346,7 +345,7 @@ pub async fn run_asana(opts: AsanaRunOpts) -> Result<()> {
     if opts.dry_run {
         let output = run_asana_import(
             &client,
-            std::io::Cursor::new(Vec::new()),
+            tokio::io::sink(),
             &pat,
             &fetch_opts,
             &resume,
@@ -363,10 +362,7 @@ pub async fn run_asana(opts: AsanaRunOpts) -> Result<()> {
         return Ok(());
     }
 
-    let sink = std::io::BufWriter::new(
-        std::fs::File::create(&out_path)
-            .with_context(|| format!("creating {}", out_path.display()))?,
-    );
+    let sink = create_archive(&out_path).await?;
     let output = run_asana_import(&client, sink, &pat, &fetch_opts, &resume, checkpoint)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;

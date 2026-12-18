@@ -1,8 +1,8 @@
 //! Live Markdown → Yjs (TipTap) conversion.
 //!
-//! Converts Markdown source text into a TipTap-compatible `XmlFragment`, using
-//! `XmlText.format()` for inline marks (bold, italic, strike, code) the way
-//! y-prosemirror stores them. Importers write descriptions and document
+//! Converts Markdown source text into a TipTap-compatible `XmlFragment`, with
+//! inline marks (bold, italic, strike, code) stored the way y-prosemirror
+//! stores them. Importers write descriptions and document
 //! content through it; MCP writes and templates go through
 //! [`crate::rich_text_markdown`], which reads the editor's tags.
 //!
@@ -11,6 +11,14 @@
 //! place (preserving TipTap's binding to it). [`build_short_id_lookup`] builds
 //! the `short_id → UUID` map used to resolve `[[WDO-42]]` item references via an
 //! [`ItemResolver`].
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use yrs::types::Attrs;
+use yrs::Any;
+
+use crate::rich_text_markdown::write::{insert_nodes, Node};
 
 /// Write description as TipTap XmlFragment, parsing markdown syntax.
 ///
@@ -47,8 +55,6 @@ pub fn write_description(
         frag.remove_range(txn, 0, len);
     }
 
-    // Delegate to write_markdown_to_fragment which uses XmlText.format() for marks
-    // (bold, italic, etc.) rather than wrapper XML elements.
     write_markdown_to_fragment(txn, &frag, content, resolver);
 
     Ok(())
@@ -65,7 +71,7 @@ enum TextSegment<'a> {
     Bold(&'a str),
     Italic(&'a str),
     /// Both marks on one span: `***text***`, or nesting (`*a **b** c*`,
-    /// `**a *b* c**`). Emitted as two overlapping formatting ranges.
+    /// `**a *b* c**`). Both marks on one run.
     BoldItalic(&'a str),
     Strike(&'a str),
     Code(&'a str),
@@ -83,251 +89,80 @@ enum TextSegment<'a> {
     ItemRef(i64),
 }
 
-/// Mark type for formatting ranges
-#[derive(Debug, Clone)]
-enum MarkType {
-    Bold,
-    Italic,
-    Strike,
-    Code,
-    /// Hyperlink mark carrying its `href` attribute.
-    Link(String),
-}
+/// The text node of a block, then its embeds (simplified: not at their exact
+/// place in the text).
+fn inline_nodes(text: &str, resolver: Option<ItemResolver<'_>>) -> Vec<Node> {
+    let mut runs: Vec<(String, Attrs)> = Vec::new();
+    let mut items = Vec::new();
+    let mut images = Vec::new();
 
-/// A range of text with a specific mark applied
-#[derive(Debug, Clone)]
-struct FormattingRange {
-    start: u32,
-    length: u32,
-    mark_type: MarkType,
-}
-
-/// An inline image embed to insert (position, src, optional alt).
-/// Handled separately from text since it's an actual element, not a mark.
-#[derive(Debug, Clone)]
-struct ImageEmbed {
-    src: String,
-    alt: Option<String>,
-}
-
-/// Text content with formatting ranges (for use with XmlText.format())
-#[derive(Debug, Clone)]
-struct FormattedTextContent {
-    /// The full text content (without any markup)
-    text: String,
-    /// Formatting ranges to apply
-    ranges: Vec<FormattingRange>,
-    /// Item embeds to insert (position, short_id)
-    /// These are handled separately since they're actual elements, not marks
-    item_embeds: Vec<(u32, i64)>,
-    /// Image embeds to insert (position, src/alt). Like item embeds, these are
-    /// actual element nodes rather than marks.
-    image_embeds: Vec<(u32, ImageEmbed)>,
-}
-
-/// Convert TextSegments to FormattedTextContent
-/// This extracts the plain text and tracks formatting ranges for later application.
-fn segments_to_formatted_content(segments: &[TextSegment<'_>]) -> FormattedTextContent {
-    let mut text = String::new();
-    let mut ranges = Vec::new();
-    let mut item_embeds = Vec::new();
-    let mut image_embeds = Vec::new();
-
-    for segment in segments {
-        let start = text.len() as u32;
-        match segment {
-            TextSegment::Plain(s) => {
-                text.push_str(s);
-            }
-            TextSegment::Bold(s) => {
-                text.push_str(s);
-                ranges.push(FormattingRange {
-                    start,
-                    length: s.len() as u32,
-                    mark_type: MarkType::Bold,
-                });
-            }
-            TextSegment::Italic(s) => {
-                text.push_str(s);
-                ranges.push(FormattingRange {
-                    start,
-                    length: s.len() as u32,
-                    mark_type: MarkType::Italic,
-                });
-            }
-            TextSegment::BoldItalic(s) => {
-                text.push_str(s);
-                for mark_type in [MarkType::Bold, MarkType::Italic] {
-                    ranges.push(FormattingRange {
-                        start,
-                        length: s.len() as u32,
-                        mark_type,
-                    });
-                }
-            }
-            TextSegment::Strike(s) => {
-                text.push_str(s);
-                ranges.push(FormattingRange {
-                    start,
-                    length: s.len() as u32,
-                    mark_type: MarkType::Strike,
-                });
-            }
-            TextSegment::Code(s) => {
-                text.push_str(s);
-                ranges.push(FormattingRange {
-                    start,
-                    length: s.len() as u32,
-                    mark_type: MarkType::Code,
-                });
-            }
-            TextSegment::Link {
-                text: link_text,
-                href,
-            } => {
-                text.push_str(link_text);
-                ranges.push(FormattingRange {
-                    start,
-                    length: link_text.len() as u32,
-                    mark_type: MarkType::Link(href.to_string()),
-                });
+    for segment in parse_inline_formatting(text) {
+        // A mark is stored under its name, `true` or a map of its attributes
+        let on = |name: &str| (Arc::from(name), Any::Bool(true));
+        let (text, marks) = match segment {
+            TextSegment::Plain(s) => (s, vec![]),
+            TextSegment::Bold(s) => (s, vec![on("bold")]),
+            TextSegment::Italic(s) => (s, vec![on("italic")]),
+            TextSegment::BoldItalic(s) => (s, vec![on("bold"), on("italic")]),
+            TextSegment::Strike(s) => (s, vec![on("strike")]),
+            TextSegment::Code(s) => (s, vec![on("code")]),
+            TextSegment::Link { text, href } => {
+                let attrs = HashMap::from([("href".to_string(), Any::String(href.into()))]);
+                (text, vec![("link".into(), Any::Map(Arc::new(attrs)))])
             }
             TextSegment::Image { alt, src } => {
-                // Image embeds are handled separately - they're actual elements.
-                image_embeds.push((
-                    start,
-                    ImageEmbed {
-                        src: src.to_string(),
-                        alt: if alt.is_empty() {
-                            None
-                        } else {
-                            Some(alt.to_string())
-                        },
-                    },
-                ));
-                // Insert a placeholder character that we'll replace with the embed
-                text.push('\u{FFFC}'); // Object replacement character
+                images.push(image(src, alt));
+                continue;
             }
             TextSegment::ItemRef(short_id) => {
-                // Item embeds are handled separately - they need to be actual elements
-                item_embeds.push((start, *short_id));
-                // Insert a placeholder character that we'll replace with the embed
-                text.push('\u{FFFC}'); // Object replacement character
+                if let Some(id) = resolver.and_then(|resolve| resolve(short_id)) {
+                    items.push(element("itemEmbed", &[("itemId", &id.to_string())], vec![]));
+                }
+                continue;
             }
+        };
+        let marks: Attrs = marks.into_iter().collect();
+        match runs.last_mut() {
+            Some((last, same)) if *same == marks => last.push_str(text),
+            _ => runs.push((text.to_string(), marks)),
         }
     }
 
-    FormattedTextContent {
-        text,
-        ranges,
-        item_embeds,
-        image_embeds,
+    let mut nodes = vec![Node::Text(runs)];
+    nodes.append(&mut items);
+    nodes.append(&mut images);
+    nodes
+}
+
+fn element(tag: &str, attrs: &[(&str, &str)], children: Vec<Node>) -> Node {
+    Node::Element {
+        tag: tag.to_string(),
+        attrs: attrs
+            .iter()
+            .map(|(name, value)| (name.to_string(), Any::String((*value).into())))
+            .collect(),
+        children,
     }
 }
 
-/// Insert formatted text into a parent XmlElement and apply formatting marks.
-/// This uses XmlText.format() which is how y-prosemirror stores marks.
-fn insert_formatted_text_into_element(
-    txn: &mut yrs::TransactionMut,
-    parent: &yrs::XmlElementRef,
-    content: &FormattedTextContent,
-    resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlFragment, XmlTextPrelim};
+fn image(src: &str, alt: &str) -> Node {
+    let attrs = [("src", src), ("alt", alt)];
+    let attrs = if alt.is_empty() { &attrs[..1] } else { &attrs };
+    element("image", attrs, vec![])
+}
 
-    let has_embeds = !content.item_embeds.is_empty() || !content.image_embeds.is_empty();
-
-    // Placeholder chars (\u{FFFC}) stand in for embeds; with embeds present we
-    // strip them from the text node and append the embed elements afterwards.
-    let text = if has_embeds {
-        content.text.replace('\u{FFFC}', "")
+/// A paragraph, without a text node when there is no text
+fn paragraph(text: &str, resolver: Option<ItemResolver<'_>>) -> Node {
+    let children = if text.is_empty() {
+        vec![]
     } else {
-        content.text.clone()
+        inline_nodes(text, resolver)
     };
-
-    let text_ref: yrs::XmlTextRef = parent.insert(txn, 0, XmlTextPrelim::new(&text));
-
-    // Apply formatting marks, adjusting positions for any stripped placeholders.
-    let placeholders_before = |start: u32| -> u32 {
-        if !has_embeds {
-            return 0;
-        }
-        let items = content.item_embeds.iter().filter(|(pos, _)| *pos < start);
-        let images = content.image_embeds.iter().filter(|(pos, _)| *pos < start);
-        (items.count() + images.count()) as u32
-    };
-    for range in &content.ranges {
-        let adjusted_start = range.start - placeholders_before(range.start);
-        apply_mark(
-            txn,
-            &text_ref,
-            adjusted_start,
-            range.length,
-            &range.mark_type,
-        );
-    }
-
-    // Append embeds after the text (simplified: not interleaved at exact offset).
-    for (_pos, short_id) in &content.item_embeds {
-        if let Some(uuid) = resolver.and_then(|r| r(*short_id)) {
-            let mut elem =
-                yrs::XmlElementPrelim::new("itemEmbed", Vec::<yrs::types::xml::XmlIn>::new());
-            elem.attributes.insert("itemId".into(), uuid.to_string());
-            parent.insert(txn, parent.len(txn), elem);
-        }
-    }
-    for (_pos, image) in &content.image_embeds {
-        let mut elem = yrs::XmlElementPrelim::new("image", Vec::<yrs::types::xml::XmlIn>::new());
-        elem.attributes.insert("src".into(), image.src.clone());
-        if let Some(alt) = &image.alt {
-            elem.attributes.insert("alt".into(), alt.clone());
-        }
-        parent.insert(txn, parent.len(txn), elem);
-    }
+    element("paragraph", &[], children)
 }
 
-/// Apply a single inline mark over a text range using `XmlText.format()` (the
-/// y-prosemirror storage form). Marks with attributes (e.g. `link`) store their
-/// value as an `Any::Map` of those attributes; attribute-less marks store
-/// `Any::Bool(true)`.
-fn apply_mark(
-    txn: &mut yrs::TransactionMut,
-    text_ref: &yrs::XmlTextRef,
-    start: u32,
-    length: u32,
-    mark_type: &MarkType,
-) {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use yrs::{Any, Text};
-
-    let mut attrs = HashMap::new();
-    match mark_type {
-        MarkType::Bold => {
-            attrs.insert("bold".into(), Any::Bool(true));
-        }
-        MarkType::Italic => {
-            attrs.insert("italic".into(), Any::Bool(true));
-        }
-        MarkType::Strike => {
-            attrs.insert("strike".into(), Any::Bool(true));
-        }
-        MarkType::Code => {
-            attrs.insert("code".into(), Any::Bool(true));
-        }
-        MarkType::Link(href) => {
-            // y-prosemirror stores a mark's attributes as a nested map keyed by
-            // the mark name, so the editor's `link` mark gets its `href` attr.
-            let mut link_attrs: HashMap<String, Any> = HashMap::new();
-            link_attrs.insert("href".to_string(), Any::String(href.clone().into()));
-            attrs.insert("link".into(), Any::Map(Arc::new(link_attrs)));
-        }
-    }
-    text_ref.format(txn, start, length, attrs);
-}
-
-/// Write markdown content to an XmlFragment using proper y-prosemirror formatting.
-/// This uses XmlText.format() for marks instead of wrapper elements.
+/// Write markdown content at the start of an XmlFragment, with marks stored
+/// the way y-prosemirror stores them.
 ///
 /// Supports:
 /// - `# Heading` (levels 1-6)
@@ -347,8 +182,14 @@ pub fn write_markdown_to_fragment(
     content: &str,
     resolver: Option<ItemResolver<'_>>,
 ) {
+    insert_nodes(txn, frag, 0, &parse_blocks(content, resolver));
+}
+
+/// Parse markdown into its blocks.
+fn parse_blocks(content: &str, resolver: Option<ItemResolver<'_>>) -> Vec<Node> {
     let mut lines = content.lines().peekable();
-    let mut element_index = 0u32;
+    let mut blocks = Vec::new();
+    let mut padding = MAX_TABLE_PADDING;
 
     while let Some(line) = lines.next() {
         // Skip empty lines between blocks
@@ -358,43 +199,41 @@ pub fn write_markdown_to_fragment(
 
         // 1. Try to parse as heading: # ## ### etc.
         if let Some((level, text)) = try_parse_heading_line(line) {
-            write_heading_element(txn, frag, element_index, level, text, resolver);
-            element_index += 1;
+            blocks.push(element(
+                "heading",
+                &[("level", &level.to_string())],
+                inline_nodes(text, resolver),
+            ));
             continue;
         }
 
         // 2. Code block: ```language
         if line.trim_start().starts_with("```") {
-            write_code_block_element(txn, frag, element_index, line, &mut lines);
-            element_index += 1;
+            blocks.push(code_block(line, &mut lines));
             continue;
         }
 
         // 3. Task list: - [ ] or - [x] (must check BEFORE bullet list)
         if is_task_list_start(line) {
-            write_task_list_element(txn, frag, element_index, line, &mut lines, resolver);
-            element_index += 1;
+            blocks.push(task_list(line, &mut lines, resolver));
             continue;
         }
 
         // 4. Bullet list: - or *
         if line.trim_start().starts_with("- ") || line.trim_start().starts_with("* ") {
-            write_bullet_list_element(txn, frag, element_index, line, &mut lines, resolver);
-            element_index += 1;
+            blocks.push(bullet_list(line, &mut lines, resolver));
             continue;
         }
 
         // 5. Ordered list: 1. 2. etc.
         if is_ordered_list_start(line) {
-            write_ordered_list_element(txn, frag, element_index, line, &mut lines, resolver);
-            element_index += 1;
+            blocks.push(ordered_list(line, &mut lines, resolver));
             continue;
         }
 
         // 6. Blockquote: >
         if line.trim_start().starts_with("> ") || line.trim() == ">" {
-            write_blockquote_element(txn, frag, element_index, line, &mut lines, resolver);
-            element_index += 1;
+            blocks.push(blockquote(line, &mut lines, resolver));
             continue;
         }
 
@@ -405,16 +244,7 @@ pub fn write_markdown_to_fragment(
                     let header_cells = split_table_row(line);
                     if header_cells.len() == sep_cols {
                         lines.next(); // consume separator
-                        write_table_element(
-                            txn,
-                            frag,
-                            element_index,
-                            &header_cells,
-                            sep_cols,
-                            &mut lines,
-                            resolver,
-                        );
-                        element_index += 1;
+                        blocks.push(table(&header_cells, &mut padding, &mut lines, resolver));
                         continue;
                     }
                 }
@@ -426,8 +256,7 @@ pub fn write_markdown_to_fragment(
         // (`inline: false`); nested in a paragraph it is schema-invalid and
         // ProseMirror silently drops it on load.
         if let Some((alt, src)) = try_parse_standalone_image(line) {
-            write_image_element(txn, frag, element_index, src, alt);
-            element_index += 1;
+            blocks.push(image(src, alt));
             continue;
         }
 
@@ -444,9 +273,13 @@ pub fn write_markdown_to_fragment(
             paragraph.push_str(next.trim());
             lines.next();
         }
-        write_paragraph_element(txn, frag, element_index, &paragraph, resolver);
-        element_index += 1;
+        blocks.push(element(
+            "paragraph",
+            &[],
+            inline_nodes(&paragraph, resolver),
+        ));
     }
+    blocks
 }
 
 /// Whether a line ends paragraph/list-item accumulation (GFM soft wrap): a
@@ -505,24 +338,6 @@ fn try_parse_standalone_image(line: &str) -> Option<(&str, &str)> {
     Some((alt, src))
 }
 
-/// Insert a block-level `image` element (a direct fragment child) — matches the
-/// editor's block-level image node, unlike the inline image embeds.
-fn write_image_element(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
-    src: &str,
-    alt: &str,
-) {
-    use yrs::XmlFragment;
-    let mut elem = yrs::XmlElementPrelim::new("image", Vec::<yrs::types::xml::XmlIn>::new());
-    elem.attributes.insert("src".into(), src.to_string());
-    if !alt.is_empty() {
-        elem.attributes.insert("alt".into(), alt.to_string());
-    }
-    frag.insert(txn, index, elem);
-}
-
 fn try_parse_heading_line(line: &str) -> Option<(u8, &str)> {
     let trimmed = line.trim();
     if !trimmed.starts_with('#') {
@@ -544,37 +359,8 @@ fn try_parse_heading_line(line: &str) -> Option<(u8, &str)> {
     Some((level as u8, text))
 }
 
-/// Write a heading element with proper y-prosemirror formatting.
-fn write_heading_element(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
-    level: u8,
-    text: &str,
-    resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
-    let mut heading = XmlElementPrelim::new("heading", Vec::<yrs::types::xml::XmlIn>::new());
-    heading.attributes.insert("level".into(), level.to_string());
-    let heading_ref: yrs::XmlElementRef = frag.insert(txn, index, heading);
-
-    // Parse inline formatting and insert with marks
-    let segments = parse_inline_formatting(text);
-    let formatted = segments_to_formatted_content(&segments);
-    insert_formatted_text_into_element(txn, &heading_ref, &formatted, resolver);
-}
-
-/// Write a code block element (no inline formatting in code blocks).
-fn write_code_block_element<'a>(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
-    first_line: &str,
-    lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
-) {
-    use yrs::{Text, XmlElementPrelim, XmlFragment, XmlTextPrelim};
-
+/// A code block (no inline formatting in code blocks).
+fn code_block<'a>(first_line: &str, lines: &mut std::iter::Peekable<std::str::Lines<'a>>) -> Node {
     // Extract language from ```lang
     let lang = first_line.trim().strip_prefix("```").unwrap_or("").trim();
 
@@ -588,31 +374,22 @@ fn write_code_block_element<'a>(
     }
     let code = code_lines.join("\n");
 
-    // Create code block element
-    let mut block = XmlElementPrelim::new("codeBlock", Vec::<yrs::types::xml::XmlIn>::new());
-    if !lang.is_empty() {
-        block.attributes.insert("language".into(), lang.to_string());
-    }
-    let block_ref: yrs::XmlElementRef = frag.insert(txn, index, block);
-
-    // Insert plain text (no formatting in code blocks)
-    if !code.is_empty() {
-        let text_ref: yrs::XmlTextRef = block_ref.insert(txn, 0, XmlTextPrelim::new(""));
-        text_ref.insert(txn, 0, &code);
-    }
+    let attrs = [("language", lang)];
+    let attrs = if lang.is_empty() { &[][..] } else { &attrs };
+    let children = if code.is_empty() {
+        vec![]
+    } else {
+        vec![Node::Text(vec![(code, Attrs::new())])]
+    };
+    element("codeBlock", attrs, children)
 }
 
-/// Write a bullet list element with proper y-prosemirror formatting.
-fn write_bullet_list_element<'a>(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
+/// A bullet list.
+fn bullet_list<'a>(
     first_line: &str,
     lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
     resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
+) -> Node {
     // Collect all bullet items
     let mut items = Vec::new();
 
@@ -643,27 +420,19 @@ fn write_bullet_list_element<'a>(
         }
     }
 
-    // Create bullet list element
-    let list = XmlElementPrelim::new("bulletList", Vec::<yrs::types::xml::XmlIn>::new());
-    let list_ref: yrs::XmlElementRef = frag.insert(txn, index, list);
-
-    // Add each list item
-    for (i, item_text) in items.iter().enumerate() {
-        write_list_item_into(txn, &list_ref, i as u32, item_text, resolver);
-    }
+    let items = items
+        .iter()
+        .map(|text| element("listItem", &[], vec![paragraph(text, resolver)]))
+        .collect();
+    element("bulletList", &[], items)
 }
 
-/// Write an ordered list element with proper y-prosemirror formatting.
-fn write_ordered_list_element<'a>(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
+/// An ordered list.
+fn ordered_list<'a>(
     first_line: &str,
     lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
     resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
+) -> Node {
     // Collect all ordered items
     let mut items = Vec::new();
 
@@ -684,28 +453,19 @@ fn write_ordered_list_element<'a>(
         }
     }
 
-    // Create ordered list element with start attribute
-    let mut list = XmlElementPrelim::new("orderedList", Vec::<yrs::types::xml::XmlIn>::new());
-    list.attributes.insert("start".into(), "1".to_string());
-    let list_ref: yrs::XmlElementRef = frag.insert(txn, index, list);
-
-    // Add each list item
-    for (i, item_text) in items.iter().enumerate() {
-        write_list_item_into(txn, &list_ref, i as u32, item_text, resolver);
-    }
+    let items = items
+        .iter()
+        .map(|text| element("listItem", &[], vec![paragraph(text, resolver)]))
+        .collect();
+    element("orderedList", &[("start", "1")], items)
 }
 
-/// Write a task list element with proper y-prosemirror formatting.
-fn write_task_list_element<'a>(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
+/// A task list.
+fn task_list<'a>(
     first_line: &str,
     lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
     resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
+) -> Node {
     // Collect all task items: (text, checked)
     let mut items: Vec<(String, bool)> = Vec::new();
 
@@ -725,27 +485,22 @@ fn write_task_list_element<'a>(
         }
     }
 
-    // Create task list element
-    let list = XmlElementPrelim::new("taskList", Vec::<yrs::types::xml::XmlIn>::new());
-    let list_ref: yrs::XmlElementRef = frag.insert(txn, index, list);
-
-    // Add each task item
-    for (i, (item_text, checked)) in items.iter().enumerate() {
-        write_task_item_into(txn, &list_ref, i as u32, item_text, *checked, resolver);
-    }
+    let items = items
+        .iter()
+        .map(|(text, checked)| {
+            let checked = [("checked", if *checked { "true" } else { "false" })];
+            element("taskItem", &checked, vec![paragraph(text, resolver)])
+        })
+        .collect();
+    element("taskList", &[], items)
 }
 
-/// Write a blockquote element with proper y-prosemirror formatting.
-fn write_blockquote_element<'a>(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
+/// A blockquote.
+fn blockquote<'a>(
     first_line: &str,
     lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
     resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
+) -> Node {
     // Collect all blockquote lines
     let mut quote_lines = Vec::new();
 
@@ -772,51 +527,31 @@ fn write_blockquote_element<'a>(
         }
     }
 
-    // Create blockquote element
-    let blockquote = XmlElementPrelim::new("blockquote", Vec::<yrs::types::xml::XmlIn>::new());
-    let blockquote_ref: yrs::XmlElementRef = frag.insert(txn, index, blockquote);
-
     // Each line becomes a paragraph inside the blockquote
-    for (i, line_text) in quote_lines.iter().enumerate() {
-        let para = XmlElementPrelim::new("paragraph", Vec::<yrs::types::xml::XmlIn>::new());
-        let para_ref: yrs::XmlElementRef = blockquote_ref.insert(txn, i as u32, para);
-
-        if !line_text.is_empty() {
-            let segments = parse_inline_formatting(line_text);
-            let formatted = segments_to_formatted_content(&segments);
-            insert_formatted_text_into_element(txn, &para_ref, &formatted, resolver);
-        }
-    }
+    let paragraphs = quote_lines
+        .iter()
+        .map(|text| paragraph(text, resolver))
+        .collect();
+    element("blockquote", &[], paragraphs)
 }
 
-/// Write a table element from parsed header cells and subsequent data rows.
-fn write_table_element<'a>(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
+/// The cells a text's tables may be padded with. A row of two characters in a
+/// wide table would otherwise turn into thousands of cells. Past this, rows
+/// stay short, and the editor adds the cells.
+const MAX_TABLE_PADDING: usize = 1000;
+
+/// A table from parsed header cells and subsequent data rows.
+fn table<'a>(
     header_cells: &[String],
-    num_cols: usize,
+    padding: &mut usize,
     lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
     resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
-    let table = XmlElementPrelim::new("table", Vec::<yrs::types::xml::XmlIn>::new());
-    let table_ref: yrs::XmlElementRef = frag.insert(txn, index, table);
-
-    let mut row_index = 0u32;
-
-    // Header row
-    let header_row = XmlElementPrelim::new("tableRow", Vec::<yrs::types::xml::XmlIn>::new());
-    let header_row_ref: yrs::XmlElementRef = table_ref.insert(txn, row_index, header_row);
-
-    for (i, cell_text) in header_cells.iter().take(num_cols).enumerate() {
-        write_table_cell(txn, &header_row_ref, i as u32, cell_text, true, resolver);
-    }
-    for i in header_cells.len()..num_cols {
-        write_table_cell(txn, &header_row_ref, i as u32, "", true, resolver);
-    }
-    row_index += 1;
+) -> Node {
+    // Colspan and rowspan are left to the editor's defaults of 1: an attribute
+    // written here is a string, where the editor expects a number.
+    let cell = |tag: &str, text: &str| element(tag, &[], vec![paragraph(text, resolver)]);
+    let header = header_cells.iter().map(|text| cell("tableHeader", text));
+    let mut rows = vec![element("tableRow", &[], header.collect())];
 
     // Data rows — consume until blank line or line without pipes
     while let Some(line) = lines.peek() {
@@ -830,120 +565,19 @@ fn write_table_element<'a>(
             break;
         }
         lines.next();
-
-        let data_row = XmlElementPrelim::new("tableRow", Vec::<yrs::types::xml::XmlIn>::new());
-        let data_row_ref: yrs::XmlElementRef = table_ref.insert(txn, row_index, data_row);
-
-        for (i, cell_text) in cells.iter().take(num_cols).enumerate() {
-            write_table_cell(txn, &data_row_ref, i as u32, cell_text, false, resolver);
-        }
-        for i in cells.len()..num_cols {
-            write_table_cell(txn, &data_row_ref, i as u32, "", false, resolver);
-        }
-        row_index += 1;
+        let missing = header_cells.len().saturating_sub(cells.len());
+        let missing = missing.min(*padding);
+        *padding -= missing;
+        let texts = cells.iter().take(header_cells.len()).map(String::as_str);
+        let texts = texts.chain(std::iter::repeat_n("", missing));
+        let cells = texts.map(|text| cell("tableCell", text)).collect();
+        rows.push(element("tableRow", &[], cells));
     }
+    element("table", &[], rows)
 }
 
-/// Write a single table cell (header or data) into a row element.
-fn write_table_cell(
-    txn: &mut yrs::TransactionMut,
-    row_ref: &yrs::XmlElementRef,
-    index: u32,
-    text: &str,
-    is_header: bool,
-    resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
-    let tag = if is_header {
-        "tableHeader"
-    } else {
-        "tableCell"
-    };
-    // Don't set colspan/rowspan — yrs stores them as strings but tiptap expects
-    // numbers. Omitting them lets tiptap use its schema defaults (colspan=1, rowspan=1).
-    let cell = XmlElementPrelim::new(tag, Vec::<yrs::types::xml::XmlIn>::new());
-    let cell_ref: yrs::XmlElementRef = row_ref.insert(txn, index, cell);
-
-    let para = XmlElementPrelim::new("paragraph", Vec::<yrs::types::xml::XmlIn>::new());
-    let para_ref: yrs::XmlElementRef = cell_ref.insert(txn, 0, para);
-
-    if !text.is_empty() {
-        let segments = parse_inline_formatting(text);
-        let formatted = segments_to_formatted_content(&segments);
-        insert_formatted_text_into_element(txn, &para_ref, &formatted, resolver);
-    }
-}
-
-/// Write a paragraph element with proper y-prosemirror formatting.
-fn write_paragraph_element(
-    txn: &mut yrs::TransactionMut,
-    frag: &yrs::XmlFragmentRef,
-    index: u32,
-    text: &str,
-    resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
-    let para = XmlElementPrelim::new("paragraph", Vec::<yrs::types::xml::XmlIn>::new());
-    let para_ref: yrs::XmlElementRef = frag.insert(txn, index, para);
-
-    let segments = parse_inline_formatting(text);
-    let formatted = segments_to_formatted_content(&segments);
-    insert_formatted_text_into_element(txn, &para_ref, &formatted, resolver);
-}
-
-/// Write a listItem into a list element (bullet or ordered).
-fn write_list_item_into(
-    txn: &mut yrs::TransactionMut,
-    list_ref: &yrs::XmlElementRef,
-    index: u32,
-    text: &str,
-    resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
-    // <listItem><paragraph>text with formatting</paragraph></listItem>
-    let list_item = XmlElementPrelim::new("listItem", Vec::<yrs::types::xml::XmlIn>::new());
-    let list_item_ref: yrs::XmlElementRef = list_ref.insert(txn, index, list_item);
-
-    let para = XmlElementPrelim::new("paragraph", Vec::<yrs::types::xml::XmlIn>::new());
-    let para_ref: yrs::XmlElementRef = list_item_ref.insert(txn, 0, para);
-
-    if !text.is_empty() {
-        let segments = parse_inline_formatting(text);
-        let formatted = segments_to_formatted_content(&segments);
-        insert_formatted_text_into_element(txn, &para_ref, &formatted, resolver);
-    }
-}
-
-/// Write a taskItem into a task list element.
-fn write_task_item_into(
-    txn: &mut yrs::TransactionMut,
-    list_ref: &yrs::XmlElementRef,
-    index: u32,
-    text: &str,
-    checked: bool,
-    resolver: Option<ItemResolver<'_>>,
-) {
-    use yrs::{XmlElementPrelim, XmlFragment};
-
-    // <taskItem checked="true/false"><paragraph>text with formatting</paragraph></taskItem>
-    let mut task_item = XmlElementPrelim::new("taskItem", Vec::<yrs::types::xml::XmlIn>::new());
-    task_item
-        .attributes
-        .insert("checked".into(), checked.to_string());
-    let task_item_ref: yrs::XmlElementRef = list_ref.insert(txn, index, task_item);
-
-    let para = XmlElementPrelim::new("paragraph", Vec::<yrs::types::xml::XmlIn>::new());
-    let para_ref: yrs::XmlElementRef = task_item_ref.insert(txn, 0, para);
-
-    if !text.is_empty() {
-        let segments = parse_inline_formatting(text);
-        let formatted = segments_to_formatted_content(&segments);
-        insert_formatted_text_into_element(txn, &para_ref, &formatted, resolver);
-    }
-}
+/// How far the `]]` of an item reference is looked for
+const MAX_ITEM_REFERENCE: usize = 64;
 
 /// Parse item reference content from [[...]] syntax.
 /// Accepts formats: "WDO-42", "42", "PREFIX-123"
@@ -977,27 +611,46 @@ fn parse_item_reference(content: &str) -> Option<i64> {
     None
 }
 
-/// Parse a markdown `[label](url)` starting at the beginning of `s`.
+/// The next `]` and `)` in a text, kept between lookups. Without that, a text
+/// of nothing but `[` would be searched to its end for each of them.
+#[derive(Default)]
+struct NextClose {
+    bracket: usize,
+    paren: usize,
+}
+
+impl NextClose {
+    /// The first `close` at or after `from`, where `known` is the last answer
+    fn find(known: &mut usize, text: &str, from: usize, close: char) -> Option<usize> {
+        if *known < from {
+            *known = text[from..].find(close).map_or(usize::MAX, |at| from + at);
+        }
+        (*known != usize::MAX).then_some(*known)
+    }
+}
+
+/// Parse a markdown `[label](url)` whose `[` is at `open`.
 ///
-/// Returns `(label, url, bytes_consumed)` where `bytes_consumed` covers the
-/// whole `[label](url)` span. Basic only: no titles, no nested/escaped brackets
-/// in the label (the first `]` ends it), and the url runs to the first `)`.
-/// Returns `None` if the shape doesn't match.
-fn parse_link_like(s: &str) -> Option<(&str, &str, usize)> {
-    let rest = s.strip_prefix('[')?;
-    let close = rest.find(']')?;
-    let label = &rest[..close];
-    // The `]` must be immediately followed by `(`.
-    let after_label = &rest[close + 1..];
-    let paren_rest = after_label.strip_prefix('(')?;
-    let paren_close = paren_rest.find(')')?;
-    let url = &paren_rest[..paren_close];
-    if url.is_empty() {
+/// Returns `(label, url, end)` where `end` is just after the `)`. Basic only:
+/// no titles, no nested/escaped brackets in the label (the first `]` ends it),
+/// and the url runs to the first `)`. Returns `None` if the shape doesn't match.
+fn parse_link_like<'a>(
+    text: &'a str,
+    open: usize,
+    next: &mut NextClose,
+) -> Option<(&'a str, &'a str, usize)> {
+    if !text[open..].starts_with('[') {
         return None;
     }
-    // consumed = '[' + label + ']' + '(' + url + ')'
-    let consumed = 1 + close + 1 + 1 + paren_close + 1;
-    Some((label, url, consumed))
+    let label_end = NextClose::find(&mut next.bracket, text, open + 1, ']')?;
+    // The `]` must be immediately followed by `(`.
+    if !text[label_end + 1..].starts_with('(') {
+        return None;
+    }
+    let url_start = label_end + 2;
+    let url_end = NextClose::find(&mut next.paren, text, url_start, ')')?;
+    let url = &text[url_start..url_end];
+    (!url.is_empty()).then(|| (&text[open + 1..label_end], url, url_end + 1))
 }
 
 /// Parse text for inline markdown formatting: **bold**, *italic*, ~~strike~~,
@@ -1009,6 +662,7 @@ fn parse_link_like(s: &str) -> Option<(&str, &str, usize)> {
 fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
     let mut segments = Vec::new();
     let mut remaining = text;
+    let mut next = NextClose::default();
 
     while !remaining.is_empty() {
         // Try to match inline code first (highest priority, doesn't nest)
@@ -1085,9 +739,10 @@ fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
         // Try to match an image (![alt](src)) BEFORE links and item refs, so
         // the leading `!` isn't mistaken for plain text + a link.
         if remaining.starts_with("![") {
-            if let Some((alt, src, consumed)) = parse_link_like(&remaining[1..]) {
+            let open = text.len() - remaining.len() + 1;
+            if let Some((alt, src, end)) = parse_link_like(text, open, &mut next) {
                 segments.push(TextSegment::Image { alt, src });
-                remaining = &remaining[1 + consumed..];
+                remaining = &text[end..];
                 continue;
             }
         }
@@ -1095,7 +750,8 @@ fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
         // Try to match item reference ([[WDO-42]] or [[42]]) BEFORE plain links,
         // so `[[...]]` isn't mis-parsed as a `[text](url)` link.
         if let Some(rest) = remaining.strip_prefix("[[") {
-            if let Some(end) = rest.find("]]") {
+            let near = &rest[..rest.floor_char_boundary(MAX_ITEM_REFERENCE)];
+            if let Some(end) = near.find("]]") {
                 let ref_content = &rest[..end];
                 if let Some(short_id) = parse_item_reference(ref_content) {
                     segments.push(TextSegment::ItemRef(short_id));
@@ -1107,10 +763,11 @@ fn parse_inline_formatting(text: &str) -> Vec<TextSegment<'_>> {
 
         // Try to match a link ([text](href)). Must come after image + item ref.
         if remaining.starts_with('[') {
-            if let Some((text, href, consumed)) = parse_link_like(remaining) {
-                if !text.is_empty() {
-                    segments.push(TextSegment::Link { text, href });
-                    remaining = &remaining[consumed..];
+            let open = text.len() - remaining.len();
+            if let Some((label, href, end)) = parse_link_like(text, open, &mut next) {
+                if !label.is_empty() {
+                    segments.push(TextSegment::Link { text: label, href });
+                    remaining = &text[end..];
                     continue;
                 }
             }
@@ -1407,25 +1064,17 @@ mod tests {
     }
 
     #[test]
-    fn test_bold_italic_segment_yields_overlapping_ranges() {
-        // BoldItalic must produce BOTH marks over the same span — the writer
-        // applies them as two XmlText.format() calls.
-        let segments = parse_inline_formatting("***x***");
-        let content = segments_to_formatted_content(&segments);
-        assert_eq!(content.text, "x");
-        assert_eq!(content.ranges.len(), 2);
-        for range in &content.ranges {
-            assert_eq!(range.start, 0);
-            assert_eq!(range.length, 1);
-        }
-        assert!(content
-            .ranges
-            .iter()
-            .any(|r| matches!(r.mark_type, MarkType::Bold)));
-        assert!(content
-            .ranges
-            .iter()
-            .any(|r| matches!(r.mark_type, MarkType::Italic)));
+    fn test_bold_italic_is_one_run_with_both_marks() {
+        let nodes = inline_nodes("***x***", None);
+        let [Node::Text(runs)] = nodes.as_slice() else {
+            panic!("one text node, got {nodes:?}")
+        };
+        let [(text, marks)] = runs.as_slice() else {
+            panic!("one run, got {runs:?}")
+        };
+        assert_eq!(text, "x");
+        assert_eq!(marks.len(), 2);
+        assert!(marks.contains_key("bold") && marks.contains_key("italic"));
     }
 
     #[test]
@@ -1849,17 +1498,18 @@ mod tests {
 
     #[test]
     fn test_parse_link_like_basic() {
+        let parse = |text| parse_link_like(text, 0, &mut NextClose::default());
         assert_eq!(
-            parse_link_like("[a](b)rest"),
+            parse("[a](b)rest"),
             Some(("a", "b", 6)),
-            "consumes only the link span"
+            "ends after the link span"
         );
         // Empty url → no match.
-        assert_eq!(parse_link_like("[a]()"), None);
+        assert_eq!(parse("[a]()"), None);
         // No paren after `]` → no match.
-        assert_eq!(parse_link_like("[a] (b)"), None);
+        assert_eq!(parse("[a] (b)"), None);
         // Not a link at all.
-        assert_eq!(parse_link_like("plain"), None);
+        assert_eq!(parse("plain"), None);
     }
 
     // =========================================================================
@@ -2311,6 +1961,44 @@ mod tests {
         let cell_count = xml.matches("<tableCell").count();
         assert_eq!(header_count, 3, "Expected 3 headers, got: {}", xml);
         assert_eq!(cell_count, 3, "Expected 3 cells (2 padded), got: {}", xml);
+    }
+
+    #[test]
+    fn short_rows_of_wide_tables_add_few_cells() {
+        let markdown = format!(
+            "{}|\n{}|\n{}",
+            "|a".repeat(500),
+            "|-".repeat(500),
+            "|b|\n".repeat(1000)
+        );
+        let xml = write_markdown_to_fragment_xml(&markdown);
+        assert_eq!(xml.matches("<tableRow").count(), 1001);
+        assert_eq!(xml.matches("<tableCell").count(), 1000 + MAX_TABLE_PADDING);
+    }
+
+    #[test]
+    fn marks_after_an_embed_stay_in_place() {
+        let nodes = inline_nodes("![alt](src) text **bold** more", None);
+        let Node::Text(runs) = &nodes[0] else {
+            panic!("text first, got {nodes:?}")
+        };
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|(t, marks)| (t.as_str(), marks.len()))
+            .collect();
+        assert_eq!(runs, [(" text ", 0), ("bold", 1), (" more", 0)]);
+        assert_eq!(nodes[1], image("src", "alt"));
+    }
+
+    /// Quadratic, any of these would take minutes
+    #[test]
+    fn hostile_text_is_written_quickly() {
+        let started = std::time::Instant::now();
+        for pattern in ["a\n\n", "- a\n", "[", "![", "[[", "[a](", "**a** b "] {
+            let markdown = pattern.repeat(300_000 / pattern.len());
+            write_markdown_to_fragment_xml(&markdown);
+        }
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
     }
 
     #[test]

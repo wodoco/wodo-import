@@ -30,9 +30,10 @@ use std::sync::Arc;
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use uuid::Uuid;
-use yrs::types::Attrs;
+use yrs::branch::{Branch, BranchPtr};
+use yrs::types::{Attrs, Delta};
 use yrs::{
-    Any, Map, Text, TransactionMut, XmlElementPrelim, XmlElementRef, XmlFragment, XmlTextPrelim,
+    Any, In, Map, Text, TransactionMut, XmlElementPrelim, XmlFragment, XmlOut, XmlTextPrelim,
     XmlTextRef,
 };
 
@@ -150,30 +151,87 @@ pub fn write_nodes<P: XmlFragment>(txn: &mut TransactionMut, parent: &P, nodes: 
 }
 
 /// Inserts `nodes` into `parent`, the first at index `at`
-fn insert_nodes<P: XmlFragment>(txn: &mut TransactionMut, parent: &P, at: u32, nodes: &[Node]) {
-    for (at, node) in (at..).zip(nodes) {
-        match node {
-            Node::Element {
-                tag,
-                attrs,
-                children,
-            } => {
-                let elem: XmlElementRef =
-                    parent.insert(txn, at, XmlElementPrelim::empty(tag.as_str()));
+pub fn insert_nodes<P: XmlFragment>(txn: &mut TransactionMut, parent: &P, at: u32, nodes: &[Node]) {
+    let inserts = nodes.iter().map(Splice::Insert);
+    let splices: Vec<Splice> = std::iter::once(Splice::Keep(at)).chain(inserts).collect();
+    splice_nodes(txn, parent, &splices);
+}
+
+/// A step of `splice_nodes` through the children of a node
+#[derive(Debug, Clone, Copy)]
+pub enum Splice<'a> {
+    Keep(u32),
+    Delete(u32),
+    Insert(&'a Node),
+}
+
+/// Edits the children of `parent`, going through them once; those after the
+/// last step stay.
+///
+/// yrs walks to the index on every insert and removal, so doing them one by
+/// one takes time quadratic in their number. A delta walks there once and goes
+/// on from there. yrs only offers it on text, which is the same list of items
+/// underneath.
+pub fn splice_nodes<P: XmlFragment>(txn: &mut TransactionMut, parent: &P, splices: &[Splice]) {
+    if !splices.iter().any(|s| !matches!(s, Splice::Keep(_))) {
+        return;
+    }
+    let mut delta: Vec<Delta<In>> = Vec::new();
+    for splice in splices {
+        match (splice, delta.last_mut()) {
+            (Splice::Keep(0) | Splice::Delete(0), _) => {}
+            (Splice::Keep(n), Some(Delta::Retain(kept, _))) => *kept += n,
+            // Each deletion walks the rest of the list
+            (Splice::Delete(n), Some(Delta::Deleted(deleted))) => *deleted += n,
+            (Splice::Keep(n), _) => delta.push(Delta::Retain(*n, None)),
+            (Splice::Delete(n), _) => delta.push(Delta::Deleted(*n)),
+            (Splice::Insert(node), _) => {
+                let empty: In = match node {
+                    Node::Element { tag, .. } => XmlElementPrelim::empty(tag.as_str()).into(),
+                    Node::Text(_) => XmlTextPrelim::new("").into(),
+                };
+                delta.push(Delta::Inserted(empty, None));
+            }
+        }
+    }
+    let branch: &Branch = parent.as_ref();
+    XmlTextRef::from(BranchPtr::from(branch)).apply_delta(txn, delta);
+
+    // The inserted children, still empty
+    let mut inserted = Vec::new();
+    let mut children = parent.children(txn);
+    for splice in splices {
+        match splice {
+            Splice::Keep(0) | Splice::Delete(_) => {}
+            Splice::Keep(n) => {
+                children.nth(*n as usize - 1);
+            }
+            Splice::Insert(node) => inserted.extend(children.next().map(|child| (*node, child))),
+        }
+    }
+    for (node, child) in inserted {
+        match (node, child) {
+            (
+                Node::Element {
+                    attrs, children, ..
+                },
+                XmlOut::Element(elem),
+            ) => {
                 // Through the attribute map: values keep their type
                 let attr_map = super::attr_map(&elem);
                 for (name, value) in attrs {
                     attr_map.insert(txn, name.as_str(), value.clone());
                 }
-                write_nodes(txn, &elem, children);
+                insert_nodes(txn, &elem, 0, children);
             }
-            Node::Text(runs) => {
-                let text: XmlTextRef = parent.insert(txn, at, XmlTextPrelim::new(""));
-                for (chunk, attrs) in runs {
-                    let at = text.len(txn);
-                    text.insert_with_attributes(txn, at, chunk, attrs.clone());
-                }
+            (Node::Text(runs), XmlOut::Text(text)) => {
+                let runs = runs.iter().filter(|(chunk, _)| !chunk.is_empty());
+                let delta = runs.map(|(chunk, attrs)| {
+                    Delta::Inserted(chunk.as_str(), Some(Box::new(attrs.clone())))
+                });
+                text.apply_delta(txn, delta);
             }
+            (node, child) => unreachable!("wrote {node:?}, found {child:?}"),
         }
     }
 }
@@ -954,6 +1012,26 @@ mod tests {
 
     fn xml(markdown: &str) -> String {
         write(markdown, None).expect("written").0
+    }
+
+    /// Long content is written in linear time: quadratic, this would take
+    /// minutes
+    #[test]
+    fn long_content_is_written_quickly() {
+        let started = std::time::Instant::now();
+        for markdown in [
+            "a\n\n".repeat(100_000),
+            "- a\n".repeat(100_000),
+            "**a** b ".repeat(50_000),
+        ] {
+            let nodes = parse_markdown(&markdown, None).unwrap();
+            let doc = Doc::new();
+            let mut txn = doc.transact_mut();
+            let frag = txn.get_or_insert_xml_fragment("content");
+            replace_fragment(&mut txn, &frag, &nodes);
+            append_fragment(&mut txn, &frag, &nodes);
+        }
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
     }
 
     #[test]

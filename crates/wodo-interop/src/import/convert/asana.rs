@@ -28,7 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::export::types::{
@@ -50,14 +50,14 @@ const NS_ASANA: Uuid = Uuid::from_u128(0x4173616e615f776f646f5f636e767431u128);
 // =============================================================================
 
 /// A bare `{ gid }` reference (parents, dependencies, membership projects…).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaRef {
     #[serde(default)]
     pub gid: String,
 }
 
 /// A `{ gid, name }` reference (assignee, story author, project member).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaNamedRef {
     #[serde(default)]
     pub gid: String,
@@ -66,7 +66,7 @@ pub struct AsanaNamedRef {
 }
 
 /// Project metadata (`GET /projects/{gid}`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaProject {
     #[serde(default)]
     pub gid: String,
@@ -83,7 +83,7 @@ pub struct AsanaProject {
 }
 
 /// A section (`GET /projects/{gid}/sections`, returned in board/list order).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaSection {
     #[serde(default)]
     pub gid: String,
@@ -92,7 +92,7 @@ pub struct AsanaSection {
 }
 
 /// One enum option of an enum/multi-enum custom field, in definition order.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaEnumOption {
     #[serde(default)]
     pub gid: String,
@@ -110,7 +110,7 @@ fn default_true() -> bool {
 
 /// A custom-field definition, as embedded in a project's
 /// `custom_field_settings` (definition order = project settings order).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaCustomFieldDef {
     #[serde(default)]
     pub gid: String,
@@ -124,14 +124,14 @@ pub struct AsanaCustomFieldDef {
 }
 
 /// One `GET /projects/{gid}/custom_field_settings` entry.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaCustomFieldSetting {
     #[serde(default)]
     pub custom_field: AsanaCustomFieldDef,
 }
 
 /// A task's value for one custom field. The `gid` equals the definition gid.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaCustomFieldValue {
     #[serde(default)]
     pub gid: String,
@@ -167,7 +167,7 @@ impl AsanaCustomFieldValue {
 }
 
 /// A task's membership in a project (which section it sits in there).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaMembership {
     #[serde(default)]
     pub project: AsanaRef,
@@ -176,7 +176,7 @@ pub struct AsanaMembership {
 }
 
 /// A tag reference as embedded on a task (workspace-level object).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaTagRef {
     #[serde(default)]
     pub gid: String,
@@ -188,7 +188,7 @@ pub struct AsanaTagRef {
 
 /// A task (`GET /tasks?project=…` / `GET /tasks/{gid}/subtasks`), with the
 /// exact `opt_fields` the fetcher requests.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaTask {
     #[serde(default)]
     pub gid: String,
@@ -236,7 +236,7 @@ pub struct AsanaTask {
 }
 
 /// A story (`GET /tasks/{gid}/stories`); only `comment_added` maps.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaStory {
     #[serde(default)]
     pub gid: String,
@@ -254,7 +254,7 @@ pub struct AsanaStory {
 
 /// An attachment (`GET /attachments?parent=…`). Only `host == "asana"` is an
 /// uploaded file; other hosts are links to third-party services.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaAttachment {
     #[serde(default)]
     pub gid: String,
@@ -277,7 +277,7 @@ pub struct AsanaAttachment {
 
 /// A workspace user (`GET /users/{gid}`) — emails are visible to workspace
 /// members, so the import mapping ladder gets real matches.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AsanaUser {
     #[serde(default)]
     pub gid: String,

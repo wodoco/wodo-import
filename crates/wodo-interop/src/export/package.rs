@@ -8,108 +8,166 @@
 //! attachments/{att_id}/{filename}   ← one entry per downloaded attachment blob
 //! ```
 //!
-//! This is a write-side mirror of the ZIP reader/writer in
-//! `wodo-admin/src/commands/anonymize.rs` (same `ZipWriter` / `SimpleFileOptions`
-//! / deflate layout); it exists here so the Linear importer can build a valid
-//! archive without depending on the admin crate.
+//! The archive streams: each entry's sizes follow its data (a data
+//! descriptor) instead of being patched into its header afterwards, so the
+//! sink is written once, front to back, and never seeks. The server stages
+//! it in S3 piece by piece while the fetch runs; the CLI writes a file.
 
-use std::io::{Cursor, Seek, SeekFrom, Write};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
-use zip::write::SimpleFileOptions;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use zip::write::{SimpleFileOptions, StreamWriter};
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::export::types::SpaceExport;
 use crate::import::limits::{check_data_json, check_rich_text};
 
+/// How much of an entry is compressed before it goes to the sink
+const PART_BYTES: usize = 1024 * 1024;
+
 /// Streaming writer for the import-wizard ZIP.
 ///
-/// Attachments are added one at a time and written straight through to the
-/// caller-provided sink `W`, so the whole archive never lives in memory — only
-/// one blob at a time. `W` is the injected destination: a local file for the
-/// CLI, an S3-staging sink on the server. `data.json` is written **last**
-/// (in [`finish`](Self::finish)) so the caller can backfill the export — e.g.
-/// real attachment sizes learned during download — before it's serialized; ZIP
-/// entry order is irrelevant to readers, which use the central directory.
-pub struct SpaceExportZip<W: Write + Seek> {
-    zip: ZipWriter<W>,
+/// Attachments are added one at a time and written through to the sink `W`,
+/// so the archive never lives in memory: one blob at a time, and at most a
+/// part of it compressed. `W` is the injected destination: a file for the CLI,
+/// S3 staging on the server. `data.json` is written **last** (in
+/// [`finish`](Self::finish)) so the caller can backfill the export, e.g. real
+/// attachment sizes learned during download, before it is serialized; readers
+/// use the central directory, so entry order doesn't matter to them.
+pub struct SpaceExportZip<W> {
+    zip: ZipWriter<StreamWriter<Pending>>,
+    pending: Pending,
+    sink: W,
+    written: u64,
     options: SimpleFileOptions,
 }
 
-impl<W: Write + Seek> SpaceExportZip<W> {
-    /// Open the archive over `writer`. The sink must be **seekable**: the ZIP
-    /// format patches each local header with sizes/CRC after the entry data, so
-    /// `ZipWriter` seeks back over it. A local file satisfies this directly; a
-    /// non-seekable target (e.g. S3 multipart) is fed via a temp-file-backed
-    /// handle.
-    pub fn new(writer: W) -> Self {
+/// Compressed bytes not yet in the sink. The ZIP writer is synchronous and the
+/// sink is not: the writer fills this, and the archive empties it into the
+/// sink after every part.
+#[derive(Clone, Default)]
+struct Pending(Arc<Mutex<Vec<u8>>>);
+
+impl Pending {
+    fn take(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Write for Pending {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Move what the ZIP writer produced into the sink
+async fn drain<W: AsyncWrite + Unpin>(
+    pending: &Pending,
+    sink: &mut W,
+    written: &mut u64,
+) -> std::io::Result<()> {
+    let bytes = pending.take();
+    if !bytes.is_empty() {
+        sink.write_all(&bytes).await?;
+        *written += bytes.len() as u64;
+    }
+    Ok(())
+}
+
+impl<W: AsyncWrite + Unpin + Send> SpaceExportZip<W> {
+    /// Open the archive over `sink`.
+    pub fn new(sink: W) -> Self {
+        let pending = Pending::default();
         Self {
-            zip: ZipWriter::new(writer),
+            zip: ZipWriter::new_stream(pending.clone()),
+            pending,
+            sink,
+            written: 0,
             options: SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
         }
     }
 
     /// Stream one attachment blob into `attachments/{att_id}/{filename}`.
-    pub fn add_attachment(
+    pub async fn add_attachment(
         &mut self,
         att_id: &str,
         filename: &str,
         bytes: &[u8],
     ) -> Result<(), String> {
-        let entry = format!("attachments/{att_id}/{filename}");
-        self.zip
-            .start_file(&entry, self.options)
-            .map_err(|e| format!("start {entry}: {e}"))?;
-        self.zip
-            .write_all(bytes)
-            .map_err(|e| format!("write {entry}: {e}"))?;
-        Ok(())
+        self.add(&format!("attachments/{att_id}/{filename}"), bytes)
+            .await
     }
 
-    /// Write `data.json` (the serialized export) and close the archive.
-    /// Returns the archive size in bytes, or an error for an export the import
-    /// would refuse.
-    pub fn finish(mut self, export: &SpaceExport) -> Result<u64, String> {
+    /// Write `data.json` (the serialized export) and close the archive and
+    /// the sink. Returns the archive size in bytes, or an error for an export
+    /// the import would refuse.
+    pub async fn finish(mut self, export: &SpaceExport) -> Result<u64, String> {
         let json = serde_json::to_vec(export).map_err(|e| format!("serialize export: {e}"))?;
         check_data_json(&json).and_then(|()| check_rich_text(export))?;
+        self.add("data.json", &json).await?;
+        let Self {
+            zip,
+            pending,
+            mut sink,
+            mut written,
+            ..
+        } = self;
+        zip.finish().map_err(|e| format!("finish zip: {e}"))?;
+        drain(&pending, &mut sink, &mut written)
+            .await
+            .map_err(|e| format!("write zip: {e}"))?;
+        sink.shutdown()
+            .await
+            .map_err(|e| format!("close zip: {e}"))?;
+        Ok(written)
+    }
+
+    async fn add(&mut self, entry: &str, bytes: &[u8]) -> Result<(), String> {
         self.zip
-            .start_file("data.json", self.options)
-            .map_err(|e| format!("start data.json: {e}"))?;
-        self.zip
-            .write_all(&json)
-            .map_err(|e| format!("write data.json: {e}"))?;
-        let mut writer = self.zip.finish().map_err(|e| format!("finish zip: {e}"))?;
-        writer.flush().map_err(|e| format!("flush zip: {e}"))?;
-        // Archive size = final stream length (robust to ZipWriter's header
-        // seek-backs, which a byte counter would over-count).
-        writer
-            .seek(SeekFrom::End(0))
-            .map_err(|e| format!("size zip: {e}"))
+            .start_file(entry, self.options)
+            .map_err(|e| format!("start {entry}: {e}"))?;
+        for part in bytes.chunks(PART_BYTES) {
+            self.zip
+                .write_all(part)
+                .map_err(|e| format!("write {entry}: {e}"))?;
+            drain(&self.pending, &mut self.sink, &mut self.written)
+                .await
+                .map_err(|e| format!("write {entry}: {e}"))?;
+        }
+        Ok(())
     }
 }
 
 /// Convenience: build the whole archive in memory and return its bytes. Prefer
 /// [`SpaceExportZip`] for large or streamed exports; this is for small exports
 /// and tests.
-pub fn write_space_export_zip(
+pub async fn write_space_export_zip(
     export: &SpaceExport,
     attachments: &[(String, String, Vec<u8>)],
 ) -> Result<Vec<u8>, String> {
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut zw = SpaceExportZip::new(&mut buf);
-        for (att_id, filename, bytes) in attachments {
-            zw.add_attachment(att_id, filename, bytes)?;
-        }
-        zw.finish(export)?;
+    let mut buf = Vec::new();
+    let mut zw = SpaceExportZip::new(&mut buf);
+    for (att_id, filename, bytes) in attachments {
+        zw.add_attachment(att_id, filename, bytes).await?;
     }
-    Ok(buf.into_inner())
+    zw.finish(export).await?;
+    Ok(buf)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::import::{build_space_from_export, ImportMaps};
-    use std::io::Read;
+    use std::io::{Cursor, Read};
     use yrs::{ReadTxn, Transact};
 
     const ATTACH: &str = "77777777-7777-7777-7777-777777777777";
@@ -142,8 +200,8 @@ mod tests {
         .unwrap()
     }
 
-    #[test]
-    fn round_trips_and_imports() {
+    #[tokio::test]
+    async fn round_trips_and_imports() {
         let export = tiny_export();
         let blobs = vec![(
             ATTACH.to_string(),
@@ -151,7 +209,7 @@ mod tests {
             b"PDF".to_vec(),
         )];
 
-        let zip_bytes = write_space_export_zip(&export, &blobs).unwrap();
+        let zip_bytes = write_space_export_zip(&export, &blobs).await.unwrap();
         assert!(zip_bytes.starts_with(b"PK"), "output is a ZIP");
 
         let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).unwrap();

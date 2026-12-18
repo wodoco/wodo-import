@@ -23,7 +23,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::export::types::{
@@ -44,7 +44,7 @@ const NS_TRELLO: Uuid = Uuid::from_u128(0x5472656c6c6f5f776f646f5f636e7674u128);
 // =============================================================================
 
 /// Board metadata (`GET /1/boards/{id}?fields=name,desc`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrelloBoard {
     pub id: String,
     #[serde(default)]
@@ -54,7 +54,7 @@ pub struct TrelloBoard {
 }
 
 /// A list (column). `closed` lists are archived but may still hold cards.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrelloList {
     pub id: String,
     #[serde(default)]
@@ -67,7 +67,7 @@ pub struct TrelloList {
 
 /// A board label. `name` is often empty (color-only labels); `color` can be
 /// null ("no color" labels).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrelloLabel {
     pub id: String,
     #[serde(default)]
@@ -77,7 +77,7 @@ pub struct TrelloLabel {
 }
 
 /// A board member. The REST API never exposes other members' emails.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloMember {
     pub id: String,
@@ -88,7 +88,7 @@ pub struct TrelloMember {
 }
 
 /// One checklist item. `due`/`id_member` are Advanced-Checklist extras.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloCheckItem {
     pub id: String,
@@ -105,7 +105,7 @@ pub struct TrelloCheckItem {
     pub id_member: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloChecklist {
     pub id: String,
@@ -118,7 +118,7 @@ pub struct TrelloChecklist {
 }
 
 /// A card attachment: an uploaded file (`is_upload`) or a bookmark link.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloAttachment {
     pub id: String,
@@ -138,13 +138,13 @@ pub struct TrelloAttachment {
     pub id_member: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrelloCustomFieldOptionValue {
     #[serde(default)]
     pub text: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrelloCustomFieldOption {
     pub id: String,
     #[serde(default)]
@@ -157,7 +157,7 @@ pub struct TrelloCustomFieldOption {
 
 /// A board custom-field definition. Only `type == "list"` (dropdown) maps to a
 /// Wodo label; text/number/date/checkbox are dropped with a warning.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrelloCustomField {
     pub id: String,
     #[serde(default)]
@@ -170,7 +170,7 @@ pub struct TrelloCustomField {
 
 /// A card's value for one custom field: dropdowns carry `id_value`, the other
 /// types carry a typed `value` object.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloCustomFieldItem {
     #[serde(default)]
@@ -182,7 +182,7 @@ pub struct TrelloCustomFieldItem {
 }
 
 /// A card, with attachments/checklists/customFieldItems inlined by the fetcher.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloCard {
     pub id: String,
@@ -220,13 +220,13 @@ pub struct TrelloCard {
     pub custom_field_items: Vec<TrelloCustomFieldItem>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct TrelloCardRef {
     #[serde(default)]
     pub id: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloCommentData {
     #[serde(default)]
@@ -237,7 +237,7 @@ pub struct TrelloCommentData {
     pub date_last_edited: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloActionMember {
     pub id: String,
@@ -248,7 +248,7 @@ pub struct TrelloActionMember {
 }
 
 /// One `commentCard` action from `GET /1/boards/{id}/actions`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrelloCommentAction {
     pub id: String,

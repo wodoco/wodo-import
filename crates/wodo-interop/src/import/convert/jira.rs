@@ -21,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::export::types::{
@@ -41,8 +41,33 @@ const NS_JIRA: Uuid = Uuid::from_u128(0x4a_69_72_61_5f_77_6f_64_6f_5f_63_6e_76_7
 // Input model (serde structs matching the Jira REST /search payload)
 // =============================================================================
 
-/// A Jira project reference (carried on every issue's `fields.project`).
+/// A rich text document (ADF), kept as JSON text: parsed, its many small
+/// objects take over ten times the memory.
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct Adf(Box<serde_json::value::RawValue>);
+
+/// As one string, which is how it is held in memory
+impl Serialize for Adf {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.get())
+    }
+}
+
+impl Adf {
+    fn parse(&self) -> serde_json::Value {
+        serde_json::from_str(self.0.get()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+impl From<serde_json::Value> for Adf {
+    fn from(document: serde_json::Value) -> Self {
+        serde_json::from_value(document).unwrap()
+    }
+}
+
+/// A Jira project reference (carried on every issue's `fields.project`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraProject {
     pub id: String,
     pub key: String,
@@ -51,7 +76,7 @@ pub struct JiraProject {
 }
 
 /// A Jira user (assignee / reporter / creator / comment author / mention).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JiraUser {
     #[serde(default)]
@@ -63,7 +88,7 @@ pub struct JiraUser {
     pub email_address: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraStatusCategory {
     /// One of: "new", "indeterminate", "done".
     #[serde(default)]
@@ -74,7 +99,7 @@ pub struct JiraStatusCategory {
     pub id: i64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JiraStatus {
     #[serde(default)]
@@ -85,7 +110,7 @@ pub struct JiraStatus {
     pub status_category: JiraStatusCategory,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraPriority {
     #[serde(default)]
     pub id: String,
@@ -93,7 +118,7 @@ pub struct JiraPriority {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JiraIssueType {
     #[serde(default)]
@@ -102,7 +127,7 @@ pub struct JiraIssueType {
     pub subtask: bool,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraComponent {
     #[serde(default)]
     pub id: String,
@@ -110,7 +135,7 @@ pub struct JiraComponent {
     pub name: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JiraVersion {
     #[serde(default)]
@@ -124,7 +149,7 @@ pub struct JiraVersion {
 }
 
 /// An inline sprint object (team-managed `customfield_10020[]`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JiraSprint {
     pub id: i64,
@@ -140,14 +165,14 @@ pub struct JiraSprint {
 }
 
 /// An issue link type (`Blocks`, `Duplicate`, `Relates`, `Cloners`, …).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraLinkType {
     #[serde(default)]
     pub name: String,
 }
 
 /// A reference to another issue inside an `issuelinks[]` entry.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraLinkedIssue {
     #[serde(default)]
     pub id: String,
@@ -158,7 +183,7 @@ pub struct JiraLinkedIssue {
 /// One `issuelinks[]` entry. Exactly one of `outward_issue`/`inward_issue` is
 /// set per entry; the converter only acts on the `outward_issue` direction so
 /// each link (which appears on both endpoints) is processed once.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JiraIssueLink {
     #[serde(default)]
@@ -170,7 +195,7 @@ pub struct JiraIssueLink {
 }
 
 /// `fields.parent` — present for both subtask→parent and story→epic.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraParent {
     #[serde(default)]
     pub id: String,
@@ -178,7 +203,7 @@ pub struct JiraParent {
     pub key: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraAttachment {
     #[serde(default)]
     pub id: String,
@@ -197,22 +222,21 @@ pub struct JiraAttachment {
     pub author: Option<JiraUser>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraComment {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub author: Option<JiraUser>,
-    /// ADF body.
     #[serde(default)]
-    pub body: Option<serde_json::Value>,
+    pub body: Option<Adf>,
     #[serde(default)]
     pub created: Option<String>,
     #[serde(default)]
     pub updated: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraComments {
     #[serde(default)]
     pub comments: Vec<JiraComment>,
@@ -220,14 +244,13 @@ pub struct JiraComments {
 
 /// The `fields` object of an issue. Custom fields are referenced by their
 /// stable ids; everything not mapped is dropped.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JiraFields {
     #[serde(default)]
     pub summary: String,
-    /// ADF document or null.
     #[serde(default)]
-    pub description: Option<serde_json::Value>,
+    pub description: Option<Adf>,
     #[serde(default)]
     pub issuetype: JiraIssueType,
     #[serde(default)]
@@ -275,7 +298,7 @@ pub struct JiraFields {
 }
 
 /// A single Jira issue from `/search`'s `issues[]`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct JiraIssue {
     pub id: String,
     pub key: String,
@@ -585,8 +608,8 @@ pub fn jira_to_space_export(project: &JiraProject, issues: &[JiraIssue]) -> Jira
 
         // Description: ADF → md → (media resolve) → yjs
         let (description_yjs, description_text) = match &f.description {
-            Some(adf) if !adf.is_null() => {
-                let md = adf_to_markdown(adf);
+            Some(adf) => {
+                let md = adf_to_markdown(&adf.parse());
                 if md.trim().is_empty() {
                     (None, None)
                 } else {
@@ -746,8 +769,7 @@ pub fn jira_to_space_export(project: &JiraProject, issues: &[JiraIssue]) -> Jira
             let md = c
                 .body
                 .as_ref()
-                .filter(|b| !b.is_null())
-                .map(adf_to_markdown)
+                .map(|b| adf_to_markdown(&b.parse()))
                 .unwrap_or_default();
             let resolved = resolve_media(
                 &md,
@@ -856,11 +878,11 @@ fn collect_users(issues: &[JiraIssue]) -> Vec<ExportUser> {
         }
         // Mentions in description + comment bodies.
         if let Some(desc) = &f.description {
-            collect_mention_users(desc, &mut record);
+            collect_mention_users(&desc.parse(), &mut record);
         }
         for c in &f.comment.comments {
             if let Some(b) = &c.body {
-                collect_mention_users(b, &mut record);
+                collect_mention_users(&b.parse(), &mut record);
             }
         }
     }
@@ -1438,7 +1460,7 @@ mod tests {
         // media.attrs.alt == attachment.filename. Fails on the old id-only match.
         let mut iss = issue("MTR-5", "10005", "Has image");
         iss.fields.status = status("1", "To Do", "new");
-        iss.fields.description = Some(json!({
+        iss.fields.description = Some(Adf::from(json!({
             "version": 1, "type": "doc",
             "content": [
                 {"type":"paragraph","content":[{"type":"text","text":"See this image."}]},
@@ -1446,7 +1468,7 @@ mod tests {
                     {"type":"media","attrs":{"type":"file","id":"533c764f-media-uuid","alt":"pic.png"}}
                 ]}
             ]
-        }));
+        })));
         iss.fields.attachment = vec![JiraAttachment {
             id: "10001".into(),
             filename: "pic.png".into(),
@@ -1547,7 +1569,7 @@ mod tests {
             name: "Task".into(),
             subtask: false,
         };
-        mtr1.fields.description = Some(rich);
+        mtr1.fields.description = Some(rich.into());
         mtr1.fields.story_points = Some(5.0);
         mtr1.fields.components = vec![JiraComponent {
             id: "10000".into(),
@@ -1588,9 +1610,9 @@ mod tests {
             comments: vec![JiraComment {
                 id: "10000".into(),
                 author: Some(user("acc-1", "Timo")),
-                body: Some(json!({"type": "doc", "version": 1, "content": [
+                body: Some(Adf::from(json!({"type": "doc", "version": 1, "content": [
                     {"type": "paragraph", "content": [
-                        {"type": "text", "text": "Pipeline draft is up."}]}]})),
+                        {"type": "text", "text": "Pipeline draft is up."}]}]}))),
                 created: Some("2026-06-22T23:42:18.996+0200".into()),
                 updated: Some("2026-06-22T23:42:18.996+0200".into()),
             }],
@@ -1892,7 +1914,7 @@ mod tests {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
-            #[derive(Deserialize)]
+            #[derive(Deserialize, Serialize)]
             struct Search {
                 #[serde(default)]
                 issues: Vec<JiraIssue>,

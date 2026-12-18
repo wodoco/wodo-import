@@ -446,7 +446,7 @@ fn number(n: f64) -> String {
 }
 
 /// The element's attributes with their values' types
-pub(crate) fn attr_map(elem: &XmlElementRef) -> MapRef {
+pub fn attr_map(elem: &XmlElementRef) -> MapRef {
     let branch: &Branch = elem.as_ref();
     MapRef::from(BranchPtr::from(branch))
 }

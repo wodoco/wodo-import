@@ -77,7 +77,7 @@ fn rich_text(export: &SpaceExport) -> impl Iterator<Item = &str> {
 
 /// Upper bound on the number of values in a JSON text: every value but the
 /// first follows a `[`, `:` or `,` outside a string.
-fn count_values(json: &[u8]) -> usize {
+pub(crate) fn count_values(json: &[u8]) -> usize {
     let mut values = 1;
     let mut in_string = false;
     let mut bytes = json.iter();
